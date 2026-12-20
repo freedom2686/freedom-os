@@ -1,0 +1,19 @@
+# Build artifacts
+*.o
+*.elf
+*.bin
+*.iso
+disk.img
+iso/root/
+
+# Test binaries
+tests/test_mem
+tests/test_fs
+tests/test_persist
+
+# JetBrains IDE
+.idea/
+
+# OS/editor cruft
+.DS_Store
+*.swp

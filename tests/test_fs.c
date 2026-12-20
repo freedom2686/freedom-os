@@ -1,0 +1,87 @@
+/* Тест fs.c на хості: make test */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "../fs.h"
+#include "../mem.h"
+
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); exit(1); } } while (0)
+
+int main(void) {
+    uint32_t hs = 1 << 20;
+    void *buf = aligned_alloc(16, hs);
+    heap_init(buf, hs);
+    struct heap_stats h0, h1;
+    heap_get_stats(&h0);
+    fs_init();
+
+    CHECK(fs_resolve(0, "/") == 0 && fs_resolve(0, "") == 0 && fs_resolve(0, "..") == 0);
+    int a = fs_create(0, "/a", FS_DIR);
+    int b = fs_create(0, "/a/b", FS_DIR);
+    CHECK(a > 0 && b > 0);
+    CHECK(fs_resolve(0, "/a/b/..") == a && fs_resolve(b, "../b/.") == b && fs_resolve(a, "b") == b);
+    CHECK(fs_create(0, "/a", FS_DIR) == FS_EEXIST);
+    CHECK(fs_create(0, "/zz/x", FS_FILE) == FS_ENOENT);
+    CHECK(fs_create(0, "/a/", FS_DIR) == FS_EEXIST);
+    CHECK(fs_create(0, "/a/..", FS_DIR) == FS_EINVAL);
+    CHECK(fs_create(0, "/0123456789012345678901234567890", FS_FILE) == FS_EINVAL);
+
+    CHECK(fs_write_path(0, "/a/f.txt", "hello", 5, 0) == 0);
+    CHECK(fs_write_path(a, "f.txt", " world", 6, 1) == 0);
+    int f = fs_resolve(0, "/a/f.txt");
+    CHECK(f > 0 && fs_get(f)->size == 11 && memcmp(fs_get(f)->data, "hello world", 11) == 0);
+    CHECK(fs_create(0, "/a/f.txt/x", FS_FILE) == FS_ENOTDIR);
+    CHECK(fs_write_path(0, "/a", "x", 1, 0) == FS_EISDIR);
+
+    /* ріст файлу */
+    char big[5000];
+    for (int i = 0; i < 5000; i++) big[i] = (char)('A' + i % 26);
+    CHECK(fs_write_path(0, "/big", big, 5000, 0) == 0);
+    int bi = fs_resolve(0, "/big");
+    CHECK(fs_get(bi)->size == 5000 && memcmp(fs_get(bi)->data, big, 5000) == 0);
+    CHECK(fs_write_path(0, "/big", big, 5000, 1) == 0 && fs_get(bi)->size == 10000);
+    CHECK(memcmp(fs_get(bi)->data + 5000, big, 5000) == 0);
+    CHECK(fs_write_path(0, "/big", "x", 1, 0) == 0 && fs_get(bi)->size == 1);
+
+    /* копіювання */
+    CHECK(fs_copy(0, "/a/f.txt", "/a/b") == 0);
+    int c = fs_resolve(0, "/a/b/f.txt");
+    CHECK(c > 0 && fs_get(c)->size == 11);
+    CHECK(fs_copy(0, "/a/f.txt", "/copy.txt") == 0);
+    CHECK(fs_copy(0, "/a/f.txt", "/a/f.txt") == FS_EINVAL);
+    CHECK(fs_copy(0, "/a", "/x") == FS_EISDIR);
+    CHECK(fs_copy(0, "/nope", "/x") == FS_ENOENT);
+
+    /* шляхи */
+    char p[64];
+    CHECK(fs_path(c, p, sizeof p) == 0 && strcmp(p, "/a/b/f.txt") == 0);
+    CHECK(fs_path(0, p, sizeof p) == 0 && strcmp(p, "/") == 0);
+
+    /* видалення */
+    CHECK(fs_remove(0, "/a", 0) == FS_ENOTEMPTY);
+    CHECK(fs_remove(0, "/", 0) == FS_EINVAL);
+    CHECK(fs_remove(0, "/a/b", b) == FS_EBUSY);
+    CHECK(fs_remove(0, "/a/b/f.txt", 0) == 0 && fs_resolve(0, "/a/b/f.txt") == FS_ENOENT);
+    CHECK(fs_remove(0, "/a/b", 0) == 0);
+
+    /* переповнення таблиці вузлів */
+    int made = 0;
+    for (int i = 0; i < 100; i++) {
+        char nm[16]; snprintf(nm, sizeof nm, "/n%d", i);
+        int r = fs_create(0, nm, FS_FILE);
+        if (r < 0) { CHECK(r == FS_ENOSPC); break; }
+        made++;
+    }
+    CHECK(made > 40);
+    for (int i = 0; i < made; i++) {
+        char nm[16]; snprintf(nm, sizeof nm, "/n%d", i);
+        CHECK(fs_remove(0, nm, 0) == 0);
+    }
+    CHECK(fs_remove(0, "/a/f.txt", 0) == 0 && fs_remove(0, "/a", 0) == 0);
+    CHECK(fs_remove(0, "/big", 0) == 0 && fs_remove(0, "/copy.txt", 0) == 0);
+
+    heap_get_stats(&h1);
+    CHECK(h1.blocks == 1 && h1.free_bytes == h0.free_bytes && h1.used_bytes == 0);  /* без витоків */
+    printf("fs ok\n");
+    return 0;
+}

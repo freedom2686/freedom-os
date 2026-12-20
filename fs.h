@@ -1,0 +1,44 @@
+#ifndef FS_H
+#define FS_H
+#include <stdint.h>
+
+#define FS_MAX_NODES 64
+#define FS_NAME_MAX  27
+#define FS_PATH_MAX  128
+#define FS_MAX_FILE  65536u
+#define FS_FILE 1
+#define FS_DIR  2
+
+#define FS_ENOENT    (-1)   /* немає такого файлу чи каталогу */
+#define FS_EEXIST    (-2)
+#define FS_ENOTDIR   (-3)
+#define FS_EISDIR    (-4)
+#define FS_ENOSPC    (-5)
+#define FS_EINVAL    (-6)
+#define FS_ENOTEMPTY (-7)
+#define FS_EBUSY     (-8)
+
+struct fs_node {
+    char name[FS_NAME_MAX + 1];
+    uint8_t type;            /* 0 = вільний вузол */
+    int parent;
+    uint8_t *data;
+    uint32_t size, cap;
+};
+
+void fs_init(void);
+int  fs_resolve(int cwd, const char *path);            /* індекс вузла або помилка (<0) */
+int  fs_create(int cwd, const char *path, int type);   /* новий файл/каталог */
+int  fs_write(int idx, const void *data, uint32_t n, int append);
+int  fs_write_path(int cwd, const char *path, const void *data, uint32_t n, int append);
+int  fs_remove(int cwd, const char *path, int cwd_now);
+int  fs_copy(int cwd, const char *src, const char *dst);
+int  fs_path(int idx, char *buf, int n);               /* абсолютний шлях вузла */
+const struct fs_node *fs_get(int idx);                 /* 0, якщо вузол вільний */
+const char *fs_strerror(int e);
+
+/* Збереження на диск: лічильник змін + серіалізація всього дерева */
+uint32_t fs_generation(void);                          /* зростає після кожної зміни */
+uint8_t *fs_snapshot(uint32_t *len, uint32_t align);   /* kmalloc-буфер (кратний align, хвіст нулі) або 0 */
+int      fs_restore(const uint8_t *buf, uint32_t len); /* 0 = дерево замінено, <0 = помилка (старе цілe) */
+#endif

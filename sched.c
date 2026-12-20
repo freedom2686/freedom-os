@@ -1,0 +1,306 @@
+/* Витісняюча багатозадачність і процеси користувача.
+ * Контекст задачі = кадр переривання на її стеку ядра. Таймер (IRQ0) або системний виклик
+ * викликає pick_next(), яка повертає стек наступної задачі; isr_common завантажує його в ESP
+ * і робить iret - це і є перемикання. Для процесів ring 3 додатково перемикаємо CR3
+ * (власний адресний простір) і TSS.esp0 (стек ядра для наступного переривання). */
+#include "sched.h"
+#include "mem.h"
+
+static struct task tasks[MAX_TASKS];
+static int cur = 0;
+static uint32_t now = 0;
+static uint32_t kernel_cr3 = 0, active_cr3 = 0;
+
+/* ---------- статус-бар ---------- */
+static volatile uint16_t *const VGAB = (volatile uint16_t *)0xB8000;
+#define SLOT_W 10
+#define SLOT_X 16
+#define BAR_ATTR 0x1F
+
+void bar_fill(uint8_t attr) {
+    for (int i = 0; i < 80; i++) VGAB[i] = ((uint16_t)attr << 8) | ' ';
+}
+void bar_put(int col, const char *s, uint8_t attr) {
+    while (*s && col < 80) VGAB[col++] = ((uint16_t)attr << 8) | (uint8_t)*s++;
+}
+static int slot_col(int id) { return SLOT_X + (id - 1) * SLOT_W; }
+static void slot_clear(int id) {
+    if (id < 1 || id >= MAX_TASKS) return;
+    for (int i = 0; i < SLOT_W; i++) VGAB[slot_col(id) + i] = (BAR_ATTR << 8) | ' ';
+}
+static void slot_text(int id, char tag, const char *txt, uint8_t attr) {
+    char b[SLOT_W + 1];
+    int n = 0;
+    b[n++] = ' '; b[n++] = tag; b[n++] = (char)('0' + id); b[n++] = ':';
+    while (*txt && n < SLOT_W) b[n++] = *txt++;
+    while (n < SLOT_W) b[n++] = ' ';
+    b[n] = 0;
+    bar_put(slot_col(id), b, attr);
+}
+static void slot_num(int id, char tag, uint32_t v, uint8_t attr) {
+    char d[8]; int k = 0;
+    v %= 1000000;
+    if (!v) d[k++] = '0';
+    while (v) { d[k++] = (char)('0' + v % 10); v /= 10; }
+    char t[8]; int n = 0;
+    while (k) t[n++] = d[--k];
+    t[n] = 0;
+    slot_text(id, tag, t, attr);
+}
+
+static void set_name(struct task *t, const char *name) {
+    int n = 0;
+    while (name[n] && n < 11) { t->name[n] = name[n]; n++; }
+    t->name[n] = 0;
+}
+
+static void init_fds(struct task *t) {
+    for (int i = 0; i < MAX_FDS; i++) { t->fds[i].node = -1; t->fds[i].pos = 0; t->fds[i].mode = 0; }
+    t->cwd = 0;
+}
+
+/* ---------- планувальник ---------- */
+void sched_init(void) {
+    for (int i = 0; i < MAX_TASKS; i++) {
+        tasks[i].state = T_UNUSED; tasks[i].cr3 = 0; tasks[i].is_user = 0; tasks[i].stack = 0;
+        init_fds(&tasks[i]);
+    }
+    tasks[0].state = T_READY;
+    set_name(&tasks[0], "shell");
+    cur = 0;
+    kernel_cr3 = paging_cr3();
+    active_cr3 = kernel_cr3;
+}
+
+/* tick=1: виклик з таймера (рахуємо час); tick=0: перемикання з системного виклику */
+static uint32_t pick_next(uint32_t cur_esp, int tick) {
+    if (tick) { now++; tasks[cur].runtime++; }
+    tasks[cur].esp = cur_esp;
+    for (int i = 0; i < MAX_TASKS; i++)
+        if (tasks[i].state == T_SLEEPING && (int32_t)(now - tasks[i].wake) >= 0)
+            tasks[i].state = T_READY;
+    for (int k = 1; k <= MAX_TASKS; k++) {            /* round-robin */
+        int i = (cur + k) % MAX_TASKS;
+        if (tasks[i].state == T_READY) { cur = i; break; }
+    }
+    struct task *t = &tasks[cur];
+    if (t->is_user) tss_set_esp0(t->kstack_top);      /* куди CPU переключиться при перериванні з ring 3 */
+    uint32_t want = t->cr3 ? t->cr3 : kernel_cr3;
+    if (want && want != active_cr3) { paging_switch(want); active_cr3 = want; }
+    return t->esp;                                    /* шелл завжди READY, тож є куди повернутись */
+}
+
+uint32_t schedule(uint32_t cur_esp) { return pick_next(cur_esp, 1); }
+uint32_t sched_yield_esp(uint32_t esp) { return pick_next(esp, 0); }
+uint32_t sched_now(void) { return now; }
+uint32_t sched_cur_cr3(void) { return tasks[cur].cr3; }
+
+uint32_t sched_exit_current(uint32_t esp) {
+    slot_clear(cur);
+    tasks[cur].state = T_ZOMBIE;
+    return pick_next(esp, 0);
+}
+
+uint32_t sched_sleep_current(uint32_t esp, uint32_t ticks) {
+    tasks[cur].wake = now + ticks;
+    tasks[cur].state = T_SLEEPING;
+    return pick_next(esp, 0);
+}
+
+uint32_t sched_wait_key(uint32_t esp) {
+    tasks[cur].state = T_WAITKEY;
+    return pick_next(esp, 0);
+}
+
+/* Викликається з обробника клавіатури: клавішу отримує перший процес, що чекає на неї.
+ * Результат getc() кладемо прямо в збережений EAX процесу - повторювати виклик не треба. */
+int sched_deliver_key(char c) {
+    for (int i = 1; i < MAX_TASKS; i++) {
+        if (tasks[i].state != T_WAITKEY) continue;
+        ((struct regs *)tasks[i].esp)->eax = (uint32_t)(uint8_t)c;
+        tasks[i].state = T_READY;
+        return 1;
+    }
+    return 0;
+}
+
+struct task *sched_cur_task(void) { return &tasks[cur]; }
+
+int task_current(void) { return cur; }
+
+static void task_exit(void) {                         /* сюди потрапляє задача ядра, що повернулась з fn */
+    uint32_t f = irq_save();
+    slot_clear(cur);
+    tasks[cur].state = T_ZOMBIE;
+    irq_restore(f);
+    for (;;) __asm__ volatile("hlt");
+}
+
+int task_create(const char *name, void (*fn)(void *), void *arg) {
+    uint32_t f = irq_save();
+    int id = -1;
+    for (int i = 1; i < MAX_TASKS; i++) if (tasks[i].state == T_UNUSED) { id = i; break; }
+    if (id < 0) { irq_restore(f); return -2; }
+    uint8_t *stack = kmalloc(STACK_SIZE);
+    if (!stack) { irq_restore(f); return -2; }
+
+    uint32_t *top = (uint32_t *)(stack + STACK_SIZE);
+    *--top = (uint32_t)arg;                           /* аргумент fn */
+    *--top = (uint32_t)task_exit;                     /* адреса повернення fn */
+    struct regs *r = (struct regs *)((uint8_t *)top - sizeof(struct regs));
+    uint32_t *w = (uint32_t *)r;
+    for (unsigned i = 0; i < sizeof(*r) / 4; i++) w[i] = 0;
+    r->ds = r->es = r->fs = r->gs = 0x10;
+    r->eip = (uint32_t)fn;
+    r->cs = 0x08;
+    r->eflags = 0x202;                                /* IF=1: задача сама витісняється таймером */
+
+    struct task *t = &tasks[id];
+    t->stack = stack; t->esp = (uint32_t)r; t->wake = 0; t->runtime = 0;
+    t->kstack_top = (uint32_t)(stack + STACK_SIZE);
+    t->cr3 = 0; t->is_user = 0;
+    init_fds(t);
+    set_name(t, name);
+    t->state = T_READY;
+    irq_restore(f);
+    return id;
+}
+
+/* Створити процес ring 3 з плаского двійкового образу: він завантажується за адресою
+ * USER_BASE у власному адресному просторі, стек - на вершині вікна. */
+int task_create_user(const char *name, const uint8_t *img, uint32_t size, int cwd, const char *args) {
+    if (size == 0 || size > USER_MAX_IMAGE) return -3;
+    uint32_t f = irq_save();
+    int id = -1;
+    for (int i = 1; i < MAX_TASKS; i++)
+        if (tasks[i].state == T_UNUSED) { id = i; tasks[i].state = T_NEW; break; }
+    irq_restore(f);
+    if (id < 0) return -2;
+
+    uint8_t *kstack = kmalloc(STACK_SIZE);
+    uint32_t dir = paging_new_space();
+    int ok = kstack && dir;
+    uint32_t pages = (size + FRAME_SIZE - 1) / FRAME_SIZE + 1;   /* +1 сторінка про запас (.bss) */
+    for (uint32_t i = 0; ok && i < pages; i++) {
+        uint32_t fr = pmm_alloc();
+        if (!fr) { ok = 0; break; }
+        uint8_t *pg = (uint8_t *)fr;
+        for (uint32_t j = 0; j < FRAME_SIZE; j++) {
+            uint32_t k = i * FRAME_SIZE + j;
+            pg[j] = k < size ? img[k] : 0;
+        }
+        if (paging_map_in(dir, USER_BASE + i * FRAME_SIZE, fr, PAGE_WRITE | PAGE_USER) != 0) {
+            pmm_free(fr); ok = 0;
+        }
+    }
+    for (uint32_t i = 1; ok && i <= USER_STACK_PAGES; i++) {
+        uint32_t fr = pmm_alloc();
+        if (!fr) { ok = 0; break; }
+        uint32_t *pg = (uint32_t *)fr;
+        for (int j = 0; j < 1024; j++) pg[j] = 0;
+        if (i == 1 && args) {                         /* аргументи програми - на вершині стека */
+            char *dst = (char *)pg + FRAME_SIZE - 256;
+            for (int k = 0; k < 255 && args[k]; k++) dst[k] = args[k];
+        }
+        if (paging_map_in(dir, USER_END - i * FRAME_SIZE, fr, PAGE_WRITE | PAGE_USER) != 0) {
+            pmm_free(fr); ok = 0;
+        }
+    }
+    if (!ok) {
+        if (dir) paging_destroy_space(dir);
+        if (kstack) kfree(kstack);
+        tasks[id].state = T_UNUSED;
+        return -2;
+    }
+
+    /* Початковий кадр: те, що CPU поклав би при перериванні з ring 3. iret "поверне" нас у програму. */
+    struct uregs *u = (struct uregs *)(kstack + STACK_SIZE - sizeof(struct uregs));
+    uint32_t *w = (uint32_t *)u;
+    for (unsigned i = 0; i < sizeof(*u) / 4; i++) w[i] = 0;
+    u->r.ds = u->r.es = u->r.fs = u->r.gs = 0x23;     /* сегменти даних користувача */
+    u->r.cs = 0x1B;                                   /* код користувача, RPL=3 */
+    u->r.eip = USER_BASE;
+    u->r.eflags = 0x202;                              /* IF=1, IOPL=0 */
+    u->useresp = USER_ARGS;                           /* стек росте вниз від рядка аргументів */
+    u->ss = 0x23;
+
+    f = irq_save();
+    struct task *t = &tasks[id];
+    t->stack = kstack; t->esp = (uint32_t)u; t->wake = 0; t->runtime = 0;
+    t->kstack_top = (uint32_t)(kstack + STACK_SIZE);
+    t->cr3 = dir; t->is_user = 1;
+    init_fds(t);
+    t->cwd = cwd;
+    set_name(t, name);
+    slot_text(id, 'P', t->name, 0x3F);
+    t->state = T_READY;
+    irq_restore(f);
+    return id;
+}
+
+void task_sleep(uint32_t ticks) {
+    int me = cur;
+    uint32_t f = irq_save();
+    tasks[me].wake = now + ticks;
+    tasks[me].state = T_SLEEPING;
+    irq_restore(f);
+    while (tasks[me].state == T_SLEEPING) __asm__ volatile("hlt");
+}
+
+int task_kill(int id) {
+    if (id < 1 || id >= MAX_TASKS) return -1;
+    uint32_t f = irq_save();
+    int ok = tasks[id].state == T_READY || tasks[id].state == T_SLEEPING || tasks[id].state == T_WAITKEY;
+    if (ok) { slot_clear(id); tasks[id].state = T_ZOMBIE; }
+    irq_restore(f);
+    return ok ? 0 : -1;
+}
+
+void task_reap(void) {                                /* викликає шелл: зомбі вже не виконується */
+    for (int i = 1; i < MAX_TASKS; i++) {
+        if (tasks[i].state != T_ZOMBIE) continue;
+        kfree(tasks[i].stack);
+        tasks[i].stack = 0;
+        if (tasks[i].cr3) { paging_destroy_space(tasks[i].cr3); tasks[i].cr3 = 0; }
+        tasks[i].is_user = 0;
+        tasks[i].state = T_UNUSED;
+    }
+}
+
+const struct task *task_get(int id) {
+    return (id >= 0 && id < MAX_TASKS) ? &tasks[id] : 0;
+}
+
+/* ---------- демонстраційні задачі ядра ---------- */
+static void t_counter(void *a) {
+    (void)a; int id = cur; uint32_t n = 0;
+    for (;;) { slot_num(id, 'C', n++, 0x2F); task_sleep(10); }
+}
+static void t_spinner(void *a) {
+    (void)a; int id = cur; const char *fr = "|/-\\"; uint32_t i = 0;
+    for (;;) { char t[2] = { fr[i++ & 3], 0 }; slot_text(id, 'S', t, 0x5F); task_sleep(5); }
+}
+static void t_busy(void *a) {                         /* "пожирач" процесора: ніколи не спить */
+    (void)a; int id = cur; uint32_t n = 0;
+    for (;;) {
+        for (volatile uint32_t i = 0; i < 3000000; i++) { }
+        slot_num(id, 'B', n++, 0x4F);
+    }
+}
+static void t_countdown(void *a) {                    /* скінченна задача: відлік 10 с і вихід */
+    (void)a; int id = cur;
+    for (int s = 10; s >= 0; s--) { slot_num(id, 'T', (uint32_t)s, 0x6F); task_sleep(100); }
+}
+
+static int streq(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
+int spawn_demo(const char *kind) {
+    if (streq(kind, "counter"))   return task_create("counter", t_counter, 0);
+    if (streq(kind, "spinner"))   return task_create("spinner", t_spinner, 0);
+    if (streq(kind, "busy"))      return task_create("busy", t_busy, 0);
+    if (streq(kind, "countdown")) return task_create("countdown", t_countdown, 0);
+    return -1;
+}

@@ -1,0 +1,987 @@
+/* Freedom OS 0.9: + драйвер диска ATA і збереження файлів (два слоти, CRC, автозбереження).
+ * Увага: текстовий режим VGA знає лише CP437, тому весь вивід англійською. */
+#include <stdint.h>
+#include <stddef.h>
+#include "mem.h"
+#include "sched.h"
+#include "fs.h"
+#include "ata.h"
+#include "persist.h"
+
+#define VGA_W 80
+#define VGA_H 25
+#define TIMER_HZ 100
+
+static volatile uint16_t *const VGA = (volatile uint16_t *)0xB8000;
+static size_t row = 1, col = 0;   /* рядок 0 - статус-бар */
+static uint8_t color = 0x0F;
+
+/* ---------- порти ---------- */
+static inline void outb(uint16_t port, uint8_t val) {
+    __asm__ volatile("outb %0, %1" : : "a"(val), "Nd"(port));
+}
+static inline uint8_t inb(uint16_t port) {
+    uint8_t v;
+    __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"(port));
+    return v;
+}
+
+/* ---------- рядки ---------- */
+static size_t kstrlen(const char *s) { size_t n = 0; while (s[n]) n++; return n; }
+static int kstrcmp(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return (unsigned char)*a - (unsigned char)*b;
+}
+static int kstartswith(const char *s, const char *p) {
+    while (*p) { if (*s++ != *p++) return 0; }
+    return 1;
+}
+
+/* ---------- екран ---------- */
+static void update_cursor(void) {
+    uint16_t pos = (uint16_t)(row * VGA_W + col);
+    outb(0x3D4, 14); outb(0x3D5, (uint8_t)(pos >> 8));
+    outb(0x3D4, 15); outb(0x3D5, (uint8_t)(pos & 0xFF));
+}
+static void scroll(void) {
+    for (size_t y = 2; y < VGA_H; y++)
+        for (size_t x = 0; x < VGA_W; x++)
+            VGA[(y - 1) * VGA_W + x] = VGA[y * VGA_W + x];
+    for (size_t x = 0; x < VGA_W; x++)
+        VGA[(VGA_H - 1) * VGA_W + x] = ((uint16_t)color << 8) | ' ';
+    row = VGA_H - 1;
+}
+static void putc_unlocked(char c) {
+    if (c == '\n') { col = 0; row++; }
+    else if (c == '\b') {
+        if (col > 0) { col--; VGA[row * VGA_W + col] = ((uint16_t)color << 8) | ' '; }
+    } else {
+        VGA[row * VGA_W + col] = ((uint16_t)color << 8) | (uint8_t)c;
+        if (++col >= VGA_W) { col = 0; row++; }
+    }
+    if (row >= VGA_H) scroll();
+    update_cursor();
+}
+static void putc(char c) { uint32_t f = irq_save(); putc_unlocked(c); irq_restore(f); }
+static void puts(const char *s) {            /* рядок виводиться атомарно */
+    uint32_t f = irq_save();
+    while (*s) putc_unlocked(*s++);
+    irq_restore(f);
+}
+static void put_dec(uint32_t v) {
+    char b[11]; int i = 10; b[i] = 0;
+    if (!v) { putc('0'); return; }
+    while (v) { b[--i] = '0' + v % 10; v /= 10; }
+    puts(b + i);
+}
+static void put_hex(uint32_t v) {
+    char b[11] = "0x";
+    for (int i = 0; i < 8; i++) b[2 + i] = "0123456789ABCDEF"[(v >> (28 - 4 * i)) & 0xF];
+    b[10] = 0;
+    puts(b);
+}
+static void clear(void) {
+    for (size_t i = VGA_W; i < VGA_W * VGA_H; i++) VGA[i] = ((uint16_t)color << 8) | ' ';
+    row = 1; col = 0;
+    update_cursor();
+}
+
+/* ---------- GDT: плоска модель пам'яті ---------- */
+struct gdt_entry {
+    uint16_t limit_low, base_low;
+    uint8_t base_mid, access, gran, base_high;
+} __attribute__((packed));
+struct dt_ptr { uint16_t limit; uint32_t base; } __attribute__((packed));
+
+struct tss_entry {                          /* TSS: нам потрібні лише ss0/esp0 (стек ядра для ring 3) */
+    uint32_t prev, esp0, ss0, esp1, ss1, esp2, ss2, cr3, eip, eflags;
+    uint32_t eax, ecx, edx, ebx, esp, ebp, esi, edi, es, cs, ss, ds, fs, gs, ldt;
+    uint16_t trap, iomap;
+} __attribute__((packed));
+static struct tss_entry tss;
+void tss_set_esp0(uint32_t esp0) { tss.esp0 = esp0; }
+
+static struct gdt_entry gdt[6];
+
+static void gdt_set(int i, uint32_t base, uint32_t limit, uint8_t access, uint8_t gran) {
+    gdt[i].base_low = base & 0xFFFF;
+    gdt[i].base_mid = (base >> 16) & 0xFF;
+    gdt[i].base_high = (base >> 24) & 0xFF;
+    gdt[i].limit_low = limit & 0xFFFF;
+    gdt[i].gran = ((limit >> 16) & 0x0F) | (gran & 0xF0);
+    gdt[i].access = access;
+}
+static void gdt_init(void) {
+    gdt_set(0, 0, 0, 0, 0);
+    gdt_set(1, 0, 0xFFFFFFFF, 0x9A, 0xCF);   /* код, ring 0 */
+    gdt_set(2, 0, 0xFFFFFFFF, 0x92, 0xCF);   /* дані, ring 0 */
+    gdt_set(3, 0, 0xFFFFFFFF, 0xFA, 0xCF);   /* код, ring 3 (селектор 0x1B) */
+    gdt_set(4, 0, 0xFFFFFFFF, 0xF2, 0xCF);   /* дані, ring 3 (селектор 0x23) */
+    tss.ss0 = 0x10;
+    tss.iomap = sizeof(tss);                 /* без I/O-бітмапа: порти для ring 3 закриті */
+    gdt_set(5, (uint32_t)&tss, sizeof(tss) - 1, 0x89, 0x00);   /* TSS */
+    struct dt_ptr p = { sizeof(gdt) - 1, (uint32_t)gdt };
+    __asm__ volatile(
+        "lgdt %0\n"
+        "mov $0x10, %%ax\n"
+        "mov %%ax, %%ds\n mov %%ax, %%es\n mov %%ax, %%fs\n"
+        "mov %%ax, %%gs\n mov %%ax, %%ss\n"
+        "ljmp $0x08, $1f\n"
+        "1:\n" : : "m"(p) : "ax", "memory");
+    __asm__ volatile("ltr %%ax" : : "a"((uint16_t)0x28));      /* завантажити TSS */
+}
+
+/* ---------- IDT + PIC ---------- */
+struct idt_entry {
+    uint16_t off_lo, sel;
+    uint8_t zero, flags;
+    uint16_t off_hi;
+} __attribute__((packed));
+
+static struct idt_entry idt[256];
+extern uint32_t isr_table[48];
+extern void isr128(void);
+
+static void idt_init(void) {
+    for (int i = 0; i < 48; i++) {
+        uint32_t h = isr_table[i];
+        idt[i].off_lo = h & 0xFFFF;
+        idt[i].sel = 0x08;
+        idt[i].zero = 0;
+        idt[i].flags = 0x8E;               /* присутній, ring 0, interrupt gate */
+        idt[i].off_hi = h >> 16;
+    }
+    uint32_t sh = (uint32_t)isr128;
+    idt[128].off_lo = sh & 0xFFFF;
+    idt[128].sel = 0x08;
+    idt[128].zero = 0;
+    idt[128].flags = 0xEE;                 /* DPL=3: int 0x80 можна викликати з ring 3 */
+    idt[128].off_hi = sh >> 16;
+    struct dt_ptr p = { sizeof(idt) - 1, (uint32_t)idt };
+    __asm__ volatile("lidt %0" : : "m"(p));
+}
+
+static void pic_init(void) {
+    outb(0x20, 0x11); outb(0xA0, 0x11);    /* ініціалізація */
+    outb(0x21, 0x20); outb(0xA1, 0x28);    /* IRQ -> вектори 32..47 */
+    outb(0x21, 0x04); outb(0xA1, 0x02);    /* каскад */
+    outb(0x21, 0x01); outb(0xA1, 0x01);    /* режим 8086 */
+    outb(0x21, 0xFC);                      /* дозволено лише IRQ0 (таймер) і IRQ1 (клавіатура) */
+    outb(0xA1, 0xFF);
+}
+
+/* ---------- таймер (PIT) ---------- */
+static volatile uint32_t ticks = 0;
+
+static void pit_init(void) {
+    uint32_t div = 1193182 / TIMER_HZ;
+    outb(0x43, 0x36);
+    outb(0x40, div & 0xFF);
+    outb(0x40, (div >> 8) & 0xFF);
+}
+
+/* ---------- клавіатура (IRQ1) + кільцевий буфер ---------- */
+static const char map_n[58] = {
+    0, 27, '1','2','3','4','5','6','7','8','9','0','-','=', '\b',
+    '\t','q','w','e','r','t','y','u','i','o','p','[',']','\n', 0,
+    'a','s','d','f','g','h','j','k','l',';','\'','`', 0,'\\',
+    'z','x','c','v','b','n','m',',','.','/', 0,'*', 0,' '
+};
+static const char map_s[58] = {
+    0, 27, '!','@','#','$','%','^','&','*','(',')','_','+', '\b',
+    '\t','Q','W','E','R','T','Y','U','I','O','P','{','}','\n', 0,
+    'A','S','D','F','G','H','J','K','L',':','"','~', 0,'|',
+    'Z','X','C','V','B','N','M','<','>','?', 0,'*', 0,' '
+};
+#define KB_SZ 256
+static volatile char kb_buf[KB_SZ];
+static volatile uint32_t kb_head = 0, kb_tail = 0;
+
+static volatile int fg_interrupt = 0;       /* натиснуто Ctrl+C */
+
+static void keyboard_irq(void) {
+    static int shift = 0, ctrl = 0;
+    uint8_t sc = inb(0x60);
+    if (sc == 0x2A || sc == 0x36) { shift = 1; return; }
+    if (sc == 0xAA || sc == 0xB6) { shift = 0; return; }
+    if (sc == 0x1D) { ctrl = 1; return; }
+    if (sc == 0x9D) { ctrl = 0; return; }
+    if (sc & 0x80 || sc >= 58) return;
+    char c = shift ? map_s[sc] : map_n[sc];
+    if (!c) return;
+    if (ctrl && (c == 'c' || c == 'C')) { fg_interrupt = 1; return; }
+    if (sched_deliver_key(c)) return;      /* процес, що чекає на клавішу, отримує її першим */
+    uint32_t next = (kb_head + 1) % KB_SZ;
+    if (next != kb_tail) { kb_buf[kb_head] = c; kb_head = next; }
+}
+
+static char getchar(void) {
+    for (;;) {
+        __asm__ volatile("cli");
+        if (kb_head != kb_tail) {
+            char c = kb_buf[kb_tail];
+            kb_tail = (kb_tail + 1) % KB_SZ;
+            __asm__ volatile("sti");
+            return c;
+        }
+        __asm__ volatile("sti; hlt");      /* спимо до наступного переривання */
+    }
+}
+
+/* ---------- спільний обробник переривань ---------- */
+static const char *exc_names[20] = {
+    "Divide by zero", "Debug", "NMI", "Breakpoint", "Overflow", "Bound range",
+    "Invalid opcode", "No FPU", "Double fault", "Coprocessor overrun", "Invalid TSS",
+    "Segment not present", "Stack fault", "General protection fault", "Page fault",
+    "Reserved", "FPU error", "Alignment check", "Machine check", "SIMD error"
+};
+
+static int user_ok(uint32_t p, uint32_t n) {           /* ділянка цілком у вікні користувача і доступна ring 3 */
+    return p >= USER_BASE && p + n <= USER_END && p + n >= p && paging_check_user(sched_cur_cr3(), p, n);
+}
+static int user_str(uint32_t p, char *out, int max) {  /* безпечно скопіювати рядок із пам'яті користувача */
+    for (int i = 0; i < max - 1; i++) {
+        if (!user_ok(p + (uint32_t)i, 1)) return -1;
+        char c = *(const char *)(p + (uint32_t)i);
+        out[i] = c;
+        if (!c) return i;
+    }
+    return -1;
+}
+struct udirent { char name[28]; uint32_t size, type; };
+
+/* Системні виклики (int 0x80): EAX = номер, EBX/ECX = аргументи, результат у EAX */
+static uint32_t syscall_handler(struct regs *r) {
+    uint32_t esp = (uint32_t)r;
+    switch (r->eax) {
+    case 1: {                                          /* write(buf, len) */
+        uint32_t p = r->ebx, n = r->ecx;
+        if (n > 256 || p < USER_BASE || p + n > USER_END || p + n < p ||
+            !paging_check_user(sched_cur_cr3(), p, n)) { r->eax = (uint32_t)-1; break; }
+        for (uint32_t i = 0; i < n; i++) putc_unlocked(((const char *)p)[i]);
+        r->eax = n;
+        break;
+    }
+    case 2: return sched_exit_current(esp);            /* exit */
+    case 3: r->eax = 0; return sched_sleep_current(esp, r->ebx);   /* sleep(ticks) */
+    case 4: r->eax = (uint32_t)task_current(); break;  /* getpid */
+    case 5: r->eax = 0; return sched_yield_esp(esp);   /* yield */
+    case 6: r->eax = sched_now(); break;               /* ticks */
+    case 7:                                            /* getc: блокуюче читання клавіші */
+        if (kb_head != kb_tail) {
+            r->eax = (uint8_t)kb_buf[kb_tail];
+            kb_tail = (kb_tail + 1) % KB_SZ;
+            break;
+        }
+        r->eax = 0;
+        return sched_wait_key(esp);
+    case 8: {                                          /* open(path, mode) -> fd */
+        char path[FS_PATH_MAX];
+        struct task *t = sched_cur_task();
+        int fd = -1;
+        for (int i = 0; i < MAX_FDS; i++) if (t->fds[i].node < 0) { fd = i; break; }
+        if (fd < 0 || r->ecx > 2 || user_str(r->ebx, path, sizeof path) < 0) { r->eax = (uint32_t)-1; break; }
+        int idx = fs_resolve(t->cwd, path);
+        if (r->ecx != 0 && idx == FS_ENOENT) idx = fs_create(t->cwd, path, FS_FILE);
+        const struct fs_node *n = idx >= 0 ? fs_get(idx) : 0;
+        if (!n || n->type != FS_FILE) { r->eax = (uint32_t)-1; break; }
+        if (r->ecx == 1) fs_write(idx, "", 0, 0);      /* режим "запис": очистити файл */
+        t->fds[fd].node = idx; t->fds[fd].pos = 0; t->fds[fd].mode = (int)r->ecx;
+        r->eax = (uint32_t)fd;
+        break;
+    }
+    case 9: {                                          /* read(fd, buf, n) -> прочитано байтів */
+        struct task *t = sched_cur_task();
+        uint32_t fd = r->ebx, buf = r->ecx, n = r->edx;
+        if (fd >= MAX_FDS || t->fds[fd].node < 0 || t->fds[fd].mode != 0 || n > 4096 || !user_ok(buf, n)) {
+            r->eax = (uint32_t)-1; break;
+        }
+        const struct fs_node *f = fs_get(t->fds[fd].node);
+        if (!f || f->type != FS_FILE) { r->eax = (uint32_t)-1; break; }
+        uint32_t left = f->size > t->fds[fd].pos ? f->size - t->fds[fd].pos : 0;
+        if (n > left) n = left;
+        for (uint32_t i = 0; i < n; i++) ((uint8_t *)buf)[i] = f->data[t->fds[fd].pos + i];
+        t->fds[fd].pos += n;
+        r->eax = n;
+        break;
+    }
+    case 10: {                                         /* fwrite(fd, buf, n): дописує у файл */
+        struct task *t = sched_cur_task();
+        uint32_t fd = r->ebx, buf = r->ecx, n = r->edx;
+        if (fd >= MAX_FDS || t->fds[fd].node < 0 || t->fds[fd].mode == 0 || n > 4096 || !user_ok(buf, n)) {
+            r->eax = (uint32_t)-1; break;
+        }
+        r->eax = fs_write(t->fds[fd].node, (const void *)buf, n, 1) == 0 ? n : (uint32_t)-1;
+        break;
+    }
+    case 11: {                                         /* close(fd) */
+        struct task *t = sched_cur_task();
+        if (r->ebx >= MAX_FDS || t->fds[r->ebx].node < 0) { r->eax = (uint32_t)-1; break; }
+        t->fds[r->ebx].node = -1;
+        r->eax = 0;
+        break;
+    }
+    case 12: {                                         /* list(path, index, struct udirent *) */
+        char path[FS_PATH_MAX];
+        struct task *t = sched_cur_task();
+        r->eax = (uint32_t)-1;
+        if (user_str(r->ebx, path, sizeof path) < 0 || !user_ok(r->edx, sizeof(struct udirent))) break;
+        int dir = fs_resolve(t->cwd, path[0] ? path : ".");
+        const struct fs_node *d = dir >= 0 ? fs_get(dir) : 0;
+        if (!d || d->type != FS_DIR) break;
+        uint32_t k = 0;
+        for (int i = 1; i < FS_MAX_NODES; i++) {
+            const struct fs_node *c = fs_get(i);
+            if (!c || c->parent != dir) continue;
+            if (k++ == r->ecx) {
+                struct udirent *o = (struct udirent *)r->edx;
+                for (int j = 0; j < 28; j++) o->name[j] = c->name[j];
+                o->size = c->size; o->type = c->type;
+                r->eax = 0;
+                break;
+            }
+        }
+        break;
+    }
+    default: r->eax = (uint32_t)-1;
+    }
+    return esp;
+}
+
+uint32_t interrupt_handler(struct regs *r) {
+    if (r->int_no == 128) return syscall_handler(r);
+    if (r->int_no < 32 && (r->cs & 3) == 3) {          /* помилка в програмі користувача: вбиваємо лише її */
+        uint32_t cr2 = 0;
+        if (r->int_no == 14) __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+        uint8_t old = color;
+        color = 0x0C;
+        puts("\n[kernel] process #"); put_dec((uint32_t)task_current());
+        puts(" killed: "); puts(r->int_no < 20 ? exc_names[r->int_no] : "exception");
+        if (r->int_no == 14) { puts(" at "); put_hex(cr2); }
+        puts(" (eip="); put_hex(r->eip); puts(")\n");
+        color = old;
+        return sched_exit_current((uint32_t)r);
+    }
+    if (r->int_no < 32) {
+        color = 0x4F;                      /* білий на червоному */
+        puts("\n*** KERNEL PANIC: ");
+        puts(r->int_no < 20 ? exc_names[r->int_no] : "Unknown exception");
+        puts(" ***\nint="); put_dec(r->int_no);
+        puts(" err="); put_hex(r->err_code);
+        puts(" eip="); put_hex(r->eip);
+        if (r->int_no == 14) {
+            uint32_t cr2;
+            __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+            puts("\nFault address: "); put_hex(cr2);
+            puts(r->err_code & 1 ? " (protection violation, " : " (page not present, ");
+            puts(r->err_code & 2 ? "write)" : "read)");
+        }
+        puts("\nSystem halted.\n");
+        for (;;) __asm__ volatile("cli; hlt");
+    }
+    uint32_t irq = r->int_no - 32;
+    if (irq == 1) keyboard_irq();
+    if (irq >= 8) outb(0xA0, 0x20);        /* EOI */
+    outb(0x20, 0x20);
+    uint32_t esp = (uint32_t)r;            /* стек, з якого продовжимо після iret */
+    if (irq == 0) { ticks++; esp = schedule(esp); }   /* тут відбувається перемикання задач */
+    return esp;
+}
+
+/* ---------- пам'ять ---------- */
+extern uint8_t kernel_end[];
+struct mbinfo { uint32_t flags, mem_lower, mem_upper; };
+#define MB 0x100000u
+static uint32_t ram_top = 0, heap_size = 0;
+static int paging_on = 0;
+
+static uint32_t align_up(uint32_t v) { return (v + FRAME_SIZE - 1) & ~(FRAME_SIZE - 1); }
+
+static void mem_init(uint32_t magic, struct mbinfo *mbi) {
+    if (magic != 0x2BADB002 || !(mbi->flags & 1)) {
+        puts("WARNING: no memory info from bootloader\n");
+        return;
+    }
+    uint32_t up = mbi->mem_upper;
+    if (up > 255 * 1024) up = 255 * 1024;          /* ліміт 256 МБ */
+    ram_top = MB + up * 1024;
+    uint32_t frames = ram_top / FRAME_SIZE;
+    uint8_t *bitmap = (uint8_t *)align_up((uint32_t)kernel_end);
+    uint32_t bm_end = align_up((uint32_t)bitmap + (frames + 7) / 8);
+
+    pmm_init(bitmap, frames);
+    pmm_free_range(bm_end, ram_top);
+    pmm_reserve_range((uint32_t)mbi, (uint32_t)mbi + FRAME_SIZE);
+
+    heap_size = (pmm_free_count() * FRAME_SIZE / 2) & ~(FRAME_SIZE - 1);
+    if (heap_size > 16 * MB) heap_size = 16 * MB;
+    pmm_reserve_range(bm_end, bm_end + heap_size);
+    heap_init((void *)bm_end, heap_size);
+    paging_init(ram_top);
+    paging_on = 1;
+}
+
+static uint32_t parse_uint(const char *s) {
+    uint32_t v = 0;
+    while (*s >= '0' && *s <= '9') v = v * 10 + (uint32_t)(*s++ - '0');
+    return v;
+}
+
+#define SLOTS 16
+static void *slot_ptr[SLOTS];
+static uint32_t slot_size[SLOTS];
+
+static void cmd_mem(void) {
+    struct heap_stats h;
+    heap_get_stats(&h);
+    puts("RAM top : "); put_dec(ram_top / 1024); puts(" KB\n");
+    puts("Paging  : "); puts(paging_on ? "ON, CR3=" : "OFF");
+    if (paging_on) put_hex(paging_cr3());
+    putc('\n');
+    puts("Frames  : free "); put_dec(pmm_free_count() * 4);
+    puts(" KB (4 KB pages)\n");
+    puts("Heap    : "); put_dec(heap_size / 1024); puts(" KB total, ");
+    put_dec(h.used_bytes); puts(" B used, "); put_dec(h.free_bytes); puts(" B free\n");
+    puts("Blocks  : "); put_dec(h.blocks); puts(" ("); put_dec(h.free_blocks);
+    puts(" free), largest free "); put_dec(h.largest_free); puts(" B\n");
+}
+
+static void cmd_alloc(const char *arg) {
+    uint32_t n = parse_uint(arg);
+    if (!n) { puts("Usage: alloc <bytes>\n"); return; }
+    for (int i = 0; i < SLOTS; i++) {
+        if (slot_ptr[i]) continue;
+        void *p = kmalloc(n);
+        if (!p) { puts("Out of memory\n"); return; }
+        slot_ptr[i] = p; slot_size[i] = n;
+        puts("#"); put_dec(i); puts(": "); put_dec(n); puts(" B at "); put_hex((uint32_t)p); putc('\n');
+        return;
+    }
+    puts("All 16 slots are used (free some)\n");
+}
+
+static void cmd_free(const char *arg) {
+    uint32_t i = parse_uint(arg);
+    if (i >= SLOTS || !slot_ptr[i]) { puts("Usage: free <slot 0-15> (see list)\n"); return; }
+    kfree(slot_ptr[i]); slot_ptr[i] = 0;
+    puts("Freed #"); put_dec(i); putc('\n');
+}
+
+static void cmd_list(void) {
+    int any = 0;
+    for (int i = 0; i < SLOTS; i++) if (slot_ptr[i]) {
+        any = 1;
+        puts("#"); put_dec(i); puts(": "); put_dec(slot_size[i]); puts(" B at "); put_hex((uint32_t)slot_ptr[i]); putc('\n');
+    }
+    if (!any) puts("No allocations\n");
+}
+
+static uint32_t parse_hex(const char *s) {
+    uint32_t v = 0;
+    for (;; s++) {
+        char c = *s;
+        if (c >= '0' && c <= '9') v = v * 16 + (uint32_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') v = v * 16 + (uint32_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') v = v * 16 + (uint32_t)(c - 'A' + 10);
+        else return v;
+    }
+}
+
+static void cmd_peek(const char *arg) {
+    uint32_t addr = parse_hex(arg) & ~3u;
+    puts("Reading "); put_hex(addr); puts(" ...\n");
+    uint32_t v = *(volatile uint32_t *)addr;       /* може викликати Page Fault */
+    puts("Value: "); put_hex(v); putc('\n');
+}
+
+static void cmd_vmtest(void) {
+    if (!paging_on) { puts("Paging is off\n"); return; }
+    const uint32_t A = 0xD0000000u, B = 0xE0000000u;
+    uint32_t fr = pmm_alloc();
+    int ok = fr != 0 && paging_translate(0x100000) == 0x100000;
+    ok = ok && paging_map(A, fr, PAGE_WRITE) == 0 && paging_map(B, fr, PAGE_WRITE) == 0;
+    if (ok) {
+        puts("Mapped "); put_hex(A); puts(" and "); put_hex(B);
+        puts(" -> frame "); put_hex(fr); putc('\n');
+        *(volatile uint32_t *)A = 0xCAFEBABE;      /* пишемо через одну адресу ... */
+        uint32_t back = *(volatile uint32_t *)B;   /* ... читаємо через іншу */
+        puts("Wrote CAFEBABE via A, read via B: "); put_hex(back); putc('\n');
+        ok = back == 0xCAFEBABE && paging_translate(A + 4) == fr + 4;
+    }
+    paging_unmap(A); paging_unmap(B);
+    ok = ok && paging_translate(A) == PAGE_NONE && paging_translate(B) == PAGE_NONE;
+    if (fr) pmm_free(fr);
+    puts(ok ? "vmtest: PASS\n" : "vmtest: FAIL\n");
+}
+
+static void cmd_ps(void) {
+    static const char *st[] = { "-", "ready", "sleep", "zombie", "new", "input" };
+    puts("ID STATE   CPU   NAME\n");
+    for (int i = 0; i < MAX_TASKS; i++) {
+        const struct task *t = task_get(i);
+        if (!t || t->state == T_UNUSED) continue;
+        put_dec((uint32_t)i); puts("  ");
+        puts(st[t->state]);
+        for (size_t k = kstrlen(st[t->state]); k < 8; k++) putc(' ');
+        put_dec(t->runtime); puts("  "); puts(t->name);
+        if (t->is_user) puts(" [user]");
+        putc('\n');
+    }
+}
+
+static void cmd_spawn(const char *arg) {
+    int id = spawn_demo(arg);
+    if (id == -1) puts("Usage: spawn <counter|spinner|busy|countdown>\n");
+    else if (id < 0) puts("No free task slots (max 6)\n");
+    else { puts("Started task #"); put_dec((uint32_t)id); puts(" ("); puts(arg); puts(")\n"); }
+}
+
+static void cmd_kill(const char *arg) {
+    if (task_kill((int)parse_uint(arg)) == 0) puts("Task killed\n");
+    else puts("Usage: kill <id>  (see ps; shell #0 can't be killed)\n");
+}
+
+/* ---------- файлова система ---------- */
+static int cwd = 0;
+
+static void fs_err(int e) { puts("Error: "); puts(fs_strerror(e)); putc('\n'); }
+
+static void put_dec_w(uint32_t v, int w) {
+    char b[11]; int i = 10; b[i] = 0;
+    if (!v) b[--i] = '0';
+    while (v) { b[--i] = (char)('0' + v % 10); v /= 10; }
+    for (int k = 10 - i; k < w; k++) putc(' ');
+    puts(b + i);
+}
+
+/* ---------- диск: автозбереження ---------- */
+static int disk_ok = 0;                          /* диск знайдено і він достатньо великий */
+static uint32_t synced_gen = 0;                  /* версія файлів, яка вже на диску */
+
+static int ata_rd(uint32_t lba, uint32_t n, void *b) { return ata_read(lba, n, b); }
+static int ata_wr(uint32_t lba, uint32_t n, const void *b) { return ata_write(lba, n, b); }
+static struct blockdev ata_bd = { 0, ata_rd, ata_wr };
+
+static void autosync(void) {                     /* викликається перед кожним запрошенням, якщо файли змінилися */
+    if (!persist_ready() || fs_generation() == synced_gen) return;
+    uint32_t g = fs_generation();
+    int r = persist_sync();
+    synced_gen = g;
+    if (r != PST_OK) { puts("[disk] save failed: "); puts(persist_strerror(r)); putc('\n'); }
+}
+
+static void prompt(void) {
+    autosync();
+    char b[FS_PATH_MAX];
+    if (fs_path(cwd, b, sizeof b) < 0) { b[0] = '?'; b[1] = 0; }
+    puts("freedom:"); puts(b); puts("> ");
+}
+
+static void cmd_ls(const char *arg) {
+    int d = fs_resolve(cwd, *arg ? arg : ".");
+    if (d < 0) { fs_err(d); return; }
+    const struct fs_node *n = fs_get(d);
+    if (n->type == FS_FILE) { put_dec_w(n->size, 7); puts("  "); puts(n->name); putc('\n'); return; }
+    int any = 0;
+    for (int i = 1; i < FS_MAX_NODES; i++) {
+        const struct fs_node *c = fs_get(i);
+        if (!c || c->parent != d) continue;
+        any = 1;
+        if (c->type == FS_DIR) { puts("  <DIR>  "); puts(c->name); puts("/\n"); }
+        else { put_dec_w(c->size, 7); puts("  "); puts(c->name); putc('\n'); }
+    }
+    if (!any) puts("(empty)\n");
+}
+
+static void cmd_cd(const char *arg) {
+    int d = fs_resolve(cwd, *arg ? arg : "/");
+    if (d < 0) fs_err(d);
+    else if (fs_get(d)->type != FS_DIR) fs_err(FS_ENOTDIR);
+    else cwd = d;
+}
+
+static void cmd_pwd(void) {
+    char b[FS_PATH_MAX];
+    if (fs_path(cwd, b, sizeof b) == 0) { puts(b); putc('\n'); }
+}
+
+static void cmd_cat(const char *arg) {
+    if (!*arg) { puts("Usage: cat <file>\n"); return; }
+    int i = fs_resolve(cwd, arg);
+    if (i < 0) { fs_err(i); return; }
+    const struct fs_node *n = fs_get(i);
+    if (n->type != FS_FILE) { fs_err(FS_EISDIR); return; }
+    for (uint32_t k = 0; k < n->size; k++) putc((char)n->data[k]);
+    if (n->size && n->data[n->size - 1] != '\n') putc('\n');
+}
+
+static void cmd_echo(const char *arg) {
+    const char *gt = arg;
+    while (*gt && *gt != '>') gt++;
+    if (!*gt) { puts(arg); putc('\n'); return; }
+    int append = gt[1] == '>';
+    const char *f = gt + (append ? 2 : 1);
+    while (*f == ' ') f++;
+    if (!*f) { puts("Usage: echo text > file   (>> to append)\n"); return; }
+    char buf[130]; int n = 0;
+    for (const char *t = arg; t < gt && n < 127; t++) buf[n++] = *t;
+    while (n > 0 && buf[n - 1] == ' ') n--;
+    buf[n++] = '\n';
+    int r = fs_write_path(cwd, f, buf, (uint32_t)n, append);
+    if (r < 0) fs_err(r);
+}
+
+static void cmd_cp(const char *arg) {
+    char src[FS_PATH_MAX]; int n = 0;
+    while (*arg && *arg != ' ' && n < FS_PATH_MAX - 1) src[n++] = *arg++;
+    src[n] = 0;
+    while (*arg == ' ') arg++;
+    if (!n || !*arg) { puts("Usage: cp <src> <dst>\n"); return; }
+    int r = fs_copy(cwd, src, arg);
+    if (r < 0) fs_err(r);
+}
+
+static void tree(int dir, int depth) {
+    for (int i = 1; i < FS_MAX_NODES; i++) {
+        const struct fs_node *c = fs_get(i);
+        if (!c || c->parent != dir) continue;
+        for (int k = 0; k < depth; k++) puts("  ");
+        puts(c->name);
+        if (c->type == FS_DIR) { puts("/\n"); tree(i, depth + 1); } else putc('\n');
+    }
+}
+
+static void cmd_df(void) {
+    uint32_t nn = 0, bytes = 0;
+    for (int i = 0; i < FS_MAX_NODES; i++) {
+        const struct fs_node *n = fs_get(i);
+        if (!n) continue;
+        nn++;
+        if (n->type == FS_FILE) bytes += n->size;
+    }
+    puts("Nodes: "); put_dec(nn); puts("/"); put_dec(FS_MAX_NODES);
+    puts(" used, file data: "); put_dec(bytes); puts(" bytes\n");
+}
+
+static int has_slash(const char *p) { for (; *p; p++) if (*p == '/') return 1; return 0; }
+
+/* Розібрати "арг1 арг2 &": прибрати завершальний '&' (фоновий запуск) */
+static void parse_args(const char *arg, char *out, int *bg) {
+    int n = 0;
+    while (arg[n] && n < 127) { out[n] = arg[n]; n++; }
+    while (n > 0 && out[n - 1] == ' ') n--;
+    *bg = 0;
+    if (n > 0 && out[n - 1] == '&') { *bg = 1; n--; while (n > 0 && out[n - 1] == ' ') n--; }
+    out[n] = 0;
+}
+
+/* Запустити програму. Повертає 0 - запущено, -1 - програми немає, -2 - не вдалося створити процес.
+ * search_cwd=1 (команда run): спершу шукаємо у поточному каталозі, потім у /bin.
+ * Для голого імені команди шукаємо лише в /bin, щоб випадково не виконати текстовий файл. */
+static int launch(const char *prog, const char *args, int bg, int search_cwd) {
+    int i = -1;
+    if (search_cwd || has_slash(prog)) i = fs_resolve(cwd, prog);
+    if ((i < 0 || fs_get(i)->type != FS_FILE) && !has_slash(prog) && kstrlen(prog) < FS_PATH_MAX - 6) {
+        char alt[FS_PATH_MAX];
+        const char *pre = "/bin/"; int n = 0;
+        while (*pre) alt[n++] = *pre++;
+        for (const char *q = prog; *q; q++) alt[n++] = *q;
+        alt[n] = 0;
+        i = fs_resolve(0, alt);
+    }
+    if (i < 0 || fs_get(i)->type != FS_FILE) return -1;
+    const struct fs_node *n = fs_get(i);
+    int id = task_create_user(n->name, n->data, n->size, cwd, args);
+    if (id < 0) return -2;
+    if (bg) {
+        puts("Started process #"); put_dec((uint32_t)id); puts(" ("); puts(n->name); puts(") in background\n");
+        return 0;
+    }
+    fg_interrupt = 0;                                  /* foreground: шелл чекає завершення, Ctrl+C - зупиняє */
+    while (task_get(id)->state != T_ZOMBIE && task_get(id)->state != T_UNUSED) {
+        if (fg_interrupt) { task_kill(id); puts("^C\n"); break; }
+        __asm__ volatile("hlt");
+    }
+    task_reap();
+    return 0;
+}
+
+static void cmd_run(const char *arg) {
+    if (!*arg) { puts("Usage: run <program> [args] [&]   (see ls /bin)\n"); return; }
+    char prog[FS_PATH_MAX]; int n = 0;
+    while (*arg && *arg != ' ' && n < FS_PATH_MAX - 1) prog[n++] = *arg++;
+    prog[n] = 0;
+    while (*arg == ' ') arg++;
+    char a[130]; int bg;
+    parse_args(arg, a, &bg);
+    int r = launch(prog, a, bg, 1);
+    if (r == -1) fs_err(FS_ENOENT);
+    else if (r < 0) puts("Cannot start process (no free slots or memory, or file too big)\n");
+}
+
+#define PROG(n) extern const uint8_t prog_##n##_start[], prog_##n##_end[];
+PROG(hello) PROG(count) PROG(spin) PROG(evil) PROG(priv) PROG(cat) PROG(ls) PROG(notes) PROG(guess) PROG(badptr)
+#define SEED_PROG(n) fs_write_path(0, "/bin/" #n, prog_##n##_start, \
+                                   (uint32_t)(prog_##n##_end - prog_##n##_start), 0)
+
+static void fs_seed(void) {
+    fs_create(0, "/home", FS_DIR);
+    fs_create(0, "/home/user", FS_DIR);
+    fs_create(0, "/tmp", FS_DIR);
+    const char *t = "Welcome to Freedom OS!\nTry: hello, guess, notes a.txt, cat a.txt, ls /bin, help prog\n";
+    fs_write_path(0, "/readme.txt", t, (uint32_t)kstrlen(t), 0);
+}
+
+/* /bin завжди перезаписуємо програмами, вбудованими в ядро: після оновлення системи вони актуальні */
+static void seed_bin(void) {
+    fs_create(0, "/bin", FS_DIR);
+    SEED_PROG(hello); SEED_PROG(count); SEED_PROG(spin); SEED_PROG(evil); SEED_PROG(priv);
+    SEED_PROG(cat); SEED_PROG(ls); SEED_PROG(notes); SEED_PROG(guess); SEED_PROG(badptr);
+}
+
+static void storage_init(void) {
+    int mounted = 0;
+    if (ata_init()) {
+        ata_bd.sectors = ata_sectors();
+        puts("Disk: "); puts(ata_model()); puts(", "); put_dec(ata_sectors() / 2048); puts(" MB\n");
+        if (persist_attach(&ata_bd) != PST_OK) {
+            puts("Disk is too small for a Freedom OS volume (need 4 MB): RAM only.\n");
+        } else {
+            disk_ok = 1;
+            int r = persist_mount();
+            if (r == PST_OK) {
+                mounted = 1;
+                puts("Files loaded from disk (version "); put_dec(persist_seq()); puts(").\n");
+            } else if (r == PST_ENOFMT) {
+                puts("This disk is not a Freedom OS volume, so nothing is written to it.\n"
+                     "Type 'format yes' to use it (this ERASES the disk!).\n");
+            } else puts("Disk read error: files live in RAM only.\n");
+        }
+    } else puts("No disk found: files live in RAM only.\n");
+    if (!mounted) fs_seed();
+    seed_bin();
+    putc('\n');
+}
+
+static void cmd_disk(void) {
+    if (!disk_ok) {
+        puts(ata_sectors() ? "Disk is too small for Freedom OS (RAM only)\n" : "No disk: files live in RAM only\n");
+        return;
+    }
+    puts("Disk   : "); puts(ata_model()); puts(", "); put_dec(ata_sectors() / 2048); puts(" MB\n");
+    if (persist_ready()) { puts("Storage: Freedom OS volume, version "); put_dec(persist_seq()); puts(", autosave ON\n"); }
+    else puts("Storage: not formatted, files stay in RAM. 'format yes' erases the disk and enables saving.\n");
+}
+
+static void cmd_sync(void) {
+    if (!persist_ready()) { puts("No formatted disk to save to (see disk)\n"); return; }
+    int r = persist_sync();
+    synced_gen = fs_generation();
+    if (r == PST_OK) { puts("Saved (version "); put_dec(persist_seq()); puts(")\n"); }
+    else { puts("Save failed: "); puts(persist_strerror(r)); putc('\n'); }
+}
+
+static void cmd_format(const char *arg) {
+    if (!disk_ok) { puts("No usable disk.\n"); return; }
+    if (kstrcmp(arg, "yes")) {
+        puts("WARNING: this ERASES the beginning of the disk ("); puts(ata_model());
+        puts(", "); put_dec(ata_sectors() / 2048);
+        puts(" MB) and turns it into a Freedom OS volume.\nType 'format yes' to continue.\n");
+        return;
+    }
+    int r = persist_format();
+    if (r == PST_OK) { synced_gen = fs_generation(); puts("Disk formatted. Files are now saved automatically.\n"); }
+    else { puts("Format failed: "); puts(persist_strerror(r)); putc('\n'); }
+}
+
+static void cmd_memtest(void) {
+    struct heap_stats a, b;
+    heap_get_stats(&a);
+    uint32_t f0 = pmm_free_count();
+    void *x = kmalloc(100), *y = kmalloc(200), *z = kmalloc(300);
+    int ok = x && y && z && x != y && y != z;
+    kfree(y); kfree(x); kfree(z);
+    heap_get_stats(&b);
+    ok = ok && b.blocks == a.blocks && b.free_bytes == a.free_bytes;
+    uint32_t p1 = pmm_alloc(), p2 = pmm_alloc();
+    ok = ok && p1 && p2 && p1 != p2 && pmm_free_count() == f0 - 2;
+    pmm_free(p1); pmm_free(p2);
+    ok = ok && pmm_free_count() == f0;
+    puts(ok ? "memtest: PASS\n" : "memtest: FAIL\n");
+}
+
+/* ---------- шелл ---------- */
+static void reboot(void) {
+    while (inb(0x64) & 2) { }
+    outb(0x64, 0xFE);
+}
+
+static void run(const char *cmd) {
+    task_reap();
+    if (kstrlen(cmd) == 0) return;
+    char word[16]; int wl = 0;
+    const char *arg = cmd;
+    while (*arg && *arg != ' ') { if (wl < 15) word[wl++] = *arg; arg++; }
+    word[wl] = 0;
+    while (*arg == ' ') arg++;
+    if (!kstrcmp(cmd, "help")) {
+        puts("Commands:\n"
+             "  help [fs|mem|prog]   more help\n"
+             "  clear, echo <t>, color <0-F>, uptime, about, reboot, halt\n"
+             "  spawn <kind>   kernel task: counter spinner busy countdown\n"
+             "  ps, kill <id>  list / stop tasks and processes\n"
+             "  run <prog> [args] [&]   run a user-mode program\n"
+             "  <prog> [args]  programs from /bin run by name (help prog)\n"
+             "  crash          trigger a kernel exception (test)\n");
+    } else if (!kstrcmp(cmd, "help prog")) {
+        puts("User programs in /bin (run in ring 3):\n"
+             "  hello          say hello\n"
+             "  cat <file>     show a file (open/read syscalls)\n"
+             "  ls [dir]       list a directory\n"
+             "  notes <file>   append typed lines to a file (empty line = save)\n"
+             "  guess          number guessing game (keyboard input)\n"
+             "  count, spin    sleep/busy demos\n"
+             "  evil, priv, badptr   try to break the kernel (it survives)\n"
+             "Add '&' to run in background. Ctrl+C stops a foreground program.\n");
+    } else if (!kstrcmp(cmd, "help mem")) {
+        puts("Memory commands:\n"
+             "  mem            memory statistics\n"
+             "  alloc <n>      kmalloc n bytes;  free <slot>;  list\n"
+             "  memtest        self-test of heap and page allocator\n"
+             "  vmtest         test virtual memory mapping\n"
+             "  peek <hex>     read memory at address (try 0)\n");
+    } else if (!kstrcmp(cmd, "help fs")) {
+        puts("File system (RAM):\n"
+             "  ls [path]      list directory\n"
+             "  cd [path]      change directory\n"
+             "  pwd            current directory\n"
+             "  mkdir <path>   create directory\n"
+             "  touch <path>   create empty file\n"
+             "  cat <file>     show file\n"
+             "  echo t > f     write text to file (>> appends)\n"
+             "  cp <a> <b>     copy file\n"
+             "  rm <path>      remove file or empty dir\n"
+             "  tree           show all files\n"
+             "  df             file system usage\n"
+             "  disk           disk and storage status\n"
+             "  sync           save files to disk now (automatic otherwise)\n"
+             "  format yes     use the disk for Freedom OS (ERASES it)\n");
+    } else if (!kstrcmp(cmd, "clear")) {
+        clear();
+    } else if (kstartswith(cmd, "echo ")) {
+        cmd_echo(cmd + 5);
+    } else if (!kstrcmp(word, "ls")) {
+        cmd_ls(arg);
+    } else if (!kstrcmp(word, "cd")) {
+        cmd_cd(arg);
+    } else if (!kstrcmp(word, "pwd")) {
+        cmd_pwd();
+    } else if (!kstrcmp(word, "mkdir")) {
+        if (!*arg) puts("Usage: mkdir <path>\n");
+        else { int r = fs_create(cwd, arg, FS_DIR); if (r < 0) fs_err(r); }
+    } else if (!kstrcmp(word, "touch")) {
+        if (!*arg) puts("Usage: touch <path>\n");
+        else if (fs_resolve(cwd, arg) < 0) { int r = fs_create(cwd, arg, FS_FILE); if (r < 0) fs_err(r); }
+    } else if (!kstrcmp(word, "cat")) {
+        cmd_cat(arg);
+    } else if (!kstrcmp(word, "cp")) {
+        cmd_cp(arg);
+    } else if (!kstrcmp(word, "rm")) {
+        if (!*arg) puts("Usage: rm <path>\n");
+        else { int r = fs_remove(cwd, arg, cwd); if (r < 0) fs_err(r); }
+    } else if (!kstrcmp(word, "tree")) {
+        puts("/\n"); tree(0, 1);
+    } else if (!kstrcmp(word, "df")) {
+        cmd_df();
+    } else if (!kstrcmp(word, "disk")) {
+        cmd_disk();
+    } else if (!kstrcmp(word, "sync")) {
+        cmd_sync();
+    } else if (!kstrcmp(word, "format")) {
+        cmd_format(arg);
+    } else if (!kstrcmp(word, "run")) {
+        cmd_run(arg);
+    } else if (kstartswith(cmd, "color ")) {
+        char c = cmd[6];
+        int v = (c >= '0' && c <= '9') ? c - '0' :
+                (c >= 'a' && c <= 'f') ? c - 'a' + 10 :
+                (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1;
+        if (v < 0) puts("Usage: color <0-F>\n"); else color = (uint8_t)v;
+    } else if (!kstrcmp(cmd, "uptime")) {
+        uint32_t t = ticks;
+        puts("Uptime: "); put_dec(t / TIMER_HZ); puts(" s ("); put_dec(t); puts(" ticks)\n");
+    } else if (!kstrcmp(cmd, "mem")) {
+        cmd_mem();
+    } else if (kstartswith(cmd, "alloc ")) {
+        cmd_alloc(cmd + 6);
+    } else if (kstartswith(cmd, "free ")) {
+        cmd_free(cmd + 5);
+    } else if (!kstrcmp(cmd, "list")) {
+        cmd_list();
+    } else if (kstartswith(cmd, "spawn ")) {
+        cmd_spawn(cmd + 6);
+    } else if (!kstrcmp(cmd, "ps")) {
+        cmd_ps();
+    } else if (kstartswith(cmd, "kill ")) {
+        cmd_kill(cmd + 5);
+    } else if (!kstrcmp(cmd, "vmtest")) {
+        cmd_vmtest();
+    } else if (kstartswith(cmd, "peek ")) {
+        cmd_peek(cmd + 5);
+    } else if (!kstrcmp(cmd, "memtest")) {
+        cmd_memtest();
+    } else if (!kstrcmp(cmd, "crash")) {
+        /* Ділення на нуль у C - UB, компілятор його викидає, тому робимо інструкцією DIV напряму */
+        __asm__ volatile("xor %%edx, %%edx\n mov $1, %%eax\n xor %%ecx, %%ecx\n div %%ecx"
+                         : : : "eax", "ecx", "edx");
+    } else if (!kstrcmp(cmd, "about")) {
+        puts("Freedom OS 0.9 - x86 teaching kernel (IRQ, paging, tasks, fs, ring 3, syscalls, disk)\n");
+    } else if (!kstrcmp(cmd, "reboot")) {
+        autosync();
+        reboot();
+    } else if (!kstrcmp(cmd, "halt")) {
+        autosync();
+        puts("System halted.\n");
+        for (;;) __asm__ volatile("cli; hlt");
+    } else {
+        char a[130]; int bg;
+        parse_args(arg, a, &bg);
+        int r = launch(word, a, bg, 0);                /* "cat file", "guess", "notes a.txt" ... */
+        if (r == -1) { puts("Unknown command: "); puts(cmd); puts("\n(try help)\n"); }
+        else if (r < 0) puts("Cannot start process\n");
+    }
+}
+
+void kernel_main(uint32_t magic, struct mbinfo *mbi) {
+    clear();
+    gdt_init();
+    idt_init();
+    pic_init();
+    pit_init();
+    mem_init(magic, mbi);
+    sched_init();
+    bar_fill(0x1F);
+    bar_put(1, "Freedom OS 0.9", 0x1F);
+    fs_init();
+    __asm__ volatile("sti");
+    puts("Freedom OS 0.9 booted. Type help.\n\n");
+    storage_init();
+    char buf[128];
+    size_t len = 0;
+    prompt();
+    for (;;) {
+        char c = getchar();
+        if (c == '\n') {
+            putc('\n');
+            buf[len] = 0;
+            run(buf);
+            len = 0;
+            prompt();
+        } else if (c == '\b') {
+            if (len > 0) { len--; putc('\b'); }
+        } else if (len < sizeof(buf) - 1 && c >= 32) {
+            buf[len++] = c;
+            putc(c);
+        }
+    }
+}
