@@ -12,21 +12,21 @@ static uint32_t now = 0;
 static uint32_t kernel_cr3 = 0, active_cr3 = 0;
 
 /* ---------- статус-бар ---------- */
-static volatile uint16_t *const VGAB = (volatile uint16_t *)0xB8000;
+extern void con_set(int x, int y, uint32_t cp, uint8_t attr);   /* kernel.c: тіньова консоль */
 #define SLOT_W 10
 #define SLOT_X 16
 #define BAR_ATTR 0x1F
 
 void bar_fill(uint8_t attr) {
-    for (int i = 0; i < 80; i++) VGAB[i] = ((uint16_t)attr << 8) | ' ';
+    for (int i = 0; i < 80; i++) con_set(i, 0, ' ', attr);
 }
 void bar_put(int col, const char *s, uint8_t attr) {
-    while (*s && col < 80) VGAB[col++] = ((uint16_t)attr << 8) | (uint8_t)*s++;
+    while (*s && col < 80) con_set(col++, 0, (uint8_t)*s++, attr);
 }
 static int slot_col(int id) { return SLOT_X + (id - 1) * SLOT_W; }
 static void slot_clear(int id) {
     if (id < 1 || id >= MAX_TASKS) return;
-    for (int i = 0; i < SLOT_W; i++) VGAB[slot_col(id) + i] = (BAR_ATTR << 8) | ' ';
+    for (int i = 0; i < SLOT_W; i++) con_set(slot_col(id) + i, 0, ' ', BAR_ATTR);
 }
 static void slot_text(int id, char tag, const char *txt, uint8_t attr) {
     char b[SLOT_W + 1];

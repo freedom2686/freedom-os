@@ -1,0 +1,170 @@
+/* Графіка: режим 1024x768x32, задній буфер, прямокутники, текст UTF-8 растровим шрифтом.
+ * Режим вмикається або через Bochs VBE (QEMU/VirtualBox, знаходимо відеокарту через PCI),
+ * або береться готовий кадровий буфер, який передав GRUB (справжнє "залізо"). */
+#include "gfx.h"
+#include "font.h"
+#include "mem.h"
+
+static uint32_t *bb;                 /* задній буфер: w*h пікселів 0x00RRGGBB */
+static uint8_t *fb;
+static uint32_t fb_pitch;
+static int W, H;
+static int cx0, cy0, cx1, cy1;       /* прямокутник відсікання [x0,x1) x [y0,y1) */
+static int can_exit_mode;
+static int bochs_mode;
+
+static inline void outw(uint16_t p, uint16_t v) { __asm__ volatile("outw %0, %1" : : "a"(v), "Nd"(p)); }
+static inline uint16_t inw(uint16_t p) { uint16_t v; __asm__ volatile("inw %1, %0" : "=a"(v) : "Nd"(p)); return v; }
+static inline void outl(uint16_t p, uint32_t v) { __asm__ volatile("outl %0, %1" : : "a"(v), "Nd"(p)); }
+static inline uint32_t inl(uint16_t p) { uint32_t v; __asm__ volatile("inl %1, %0" : "=a"(v) : "Nd"(p)); return v; }
+
+static uint32_t pci_read(int bus, int dev, int fn, int off) {
+    outl(0xCF8, 0x80000000u | ((uint32_t)bus << 16) | ((uint32_t)dev << 11) | ((uint32_t)fn << 8) | (uint32_t)(off & 0xFC));
+    return inl(0xCFC);
+}
+
+static int find_vga(uint32_t *bar0) {            /* QEMU std VGA (1234:1111) і VirtualBox (80EE:BEEF) */
+    for (int dev = 0; dev < 32; dev++)
+        for (int fn = 0; fn < 8; fn++) {
+            uint32_t id = pci_read(0, dev, fn, 0);
+            if (id == 0xFFFFFFFFu) continue;
+            uint16_t ven = id & 0xFFFF, devid = id >> 16;
+            if ((ven == 0x1234 && devid == 0x1111) || (ven == 0x80EE && devid == 0xBEEF)) {
+                *bar0 = pci_read(0, dev, fn, 0x10) & ~0xFu;
+                return 1;
+            }
+        }
+    return 0;
+}
+
+static void vbe_w(uint16_t idx, uint16_t val) { outw(0x1CE, idx); outw(0x1CF, val); }
+
+int gfx_init(const struct fbinfo *mb) {
+    uint32_t addr, pitch; int w, h;
+    if (!paging_cr3()) return GFX_ENOPAGING;
+    if (mb) {
+        if (mb->bpp != 32 || mb->type != 1) return GFX_EFORMAT;
+        addr = mb->addr; pitch = mb->pitch; w = (int)mb->w; h = (int)mb->h;
+        bochs_mode = 0; can_exit_mode = 0;
+    } else {
+        uint32_t bar;
+        if (!find_vga(&bar)) return GFX_ENODEV;
+        outw(0x1CE, 0);
+        uint16_t id = inw(0x1CF);
+        if (id < 0xB0C4 || id > 0xB0CF) return GFX_ENODEV;
+        w = 1024; h = 768;
+        vbe_w(4, 0);                             /* вимкнути, налаштувати, ввімкнути з лінійним буфером */
+        vbe_w(1, (uint16_t)w); vbe_w(2, (uint16_t)h); vbe_w(3, 32);
+        vbe_w(4, 0x41);
+        addr = bar; pitch = (uint32_t)w * 4;
+        bochs_mode = 1; can_exit_mode = 1;
+    }
+    for (uint32_t a = addr & ~0xFFFu; a < addr + pitch * (uint32_t)h; a += FRAME_SIZE)
+        paging_map(a, a, PAGE_WRITE);            /* кадровий буфер лежить поза RAM - відображаємо його */
+    bb = kmalloc((uint32_t)w * (uint32_t)h * 4);
+    if (!bb) { if (bochs_mode) vbe_w(4, 0); return GFX_ENOMEM; }
+    fb = (uint8_t *)addr; fb_pitch = pitch; W = w; H = h;
+    for (int i = 0; i < W * H; i++) bb[i] = 0;
+    gfx_noclip();
+    return GFX_OK;
+}
+
+void gfx_exit(void) {
+    if (bochs_mode) vbe_w(4, 0);                 /* назад у стандартний VGA-текст */
+    if (bb) { kfree(bb); bb = 0; }
+}
+int gfx_can_exit(void) { return can_exit_mode; }
+int gfx_w(void) { return W; }
+int gfx_h(void) { return H; }
+
+void gfx_clip(int x, int y, int w, int h) {
+    cx0 = x < 0 ? 0 : x; cy0 = y < 0 ? 0 : y;
+    cx1 = x + w > W ? W : x + w; cy1 = y + h > H ? H : y + h;
+}
+void gfx_noclip(void) { gfx_clip(0, 0, W, H); }
+
+void gfx_rect(int x, int y, int w, int h, uint32_t c) {
+    int x0 = x < cx0 ? cx0 : x, y0 = y < cy0 ? cy0 : y;
+    int x1 = x + w > cx1 ? cx1 : x + w, y1 = y + h > cy1 ? cy1 : y + h;
+    for (int j = y0; j < y1; j++) {
+        uint32_t *p = bb + j * W;
+        for (int i = x0; i < x1; i++) p[i] = c;
+    }
+}
+void gfx_frame(int x, int y, int w, int h, uint32_t c) {
+    gfx_rect(x, y, w, 1, c); gfx_rect(x, y + h - 1, w, 1, c);
+    gfx_rect(x, y, 1, h, c); gfx_rect(x + w - 1, y, 1, h, c);
+}
+void gfx_pixel(int x, int y, uint32_t c) {
+    if (x >= cx0 && x < cx1 && y >= cy0 && y < cy1) bb[y * W + x] = c;
+}
+
+static int glyph_index(uint32_t cp) {            /* двійковий пошук у відсортованій таблиці */
+    int lo = 0, hi = FONT_COUNT - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (font_cps[mid] == cp) return mid;
+        if (font_cps[mid] < cp) lo = mid + 1; else hi = mid - 1;
+    }
+    return -1;
+}
+
+void gfx_glyph(int x, int y, uint32_t cp, uint32_t fg, int64_t bg) {
+    int gi = glyph_index(cp);
+    if (gi < 0) gi = glyph_index('?');
+    const uint8_t *g = font_bits[gi];
+    for (int r = 0; r < 16; r++) {
+        int py = y + r;
+        if (py < cy0 || py >= cy1) continue;
+        uint8_t bits = g[r];
+        for (int c = 0; c < 8; c++) {
+            int px = x + c;
+            if (px < cx0 || px >= cx1) continue;
+            if (bits & (0x80 >> c)) bb[py * W + px] = fg;
+            else if (bg >= 0) bb[py * W + px] = (uint32_t)bg;
+        }
+    }
+}
+
+static uint32_t u8_next(const char **pp) {       /* декодувати один символ UTF-8 */
+    const uint8_t *p = (const uint8_t *)*pp;
+    uint32_t cp = *p++;
+    if (cp >= 0xC0 && cp < 0xE0 && (*p & 0xC0) == 0x80) { cp = ((cp & 0x1F) << 6) | (*p++ & 0x3F); }
+    else if (cp >= 0xE0 && cp < 0xF0 && (p[0] & 0xC0) == 0x80 && (p[1] & 0xC0) == 0x80) {
+        cp = ((cp & 0x0F) << 12) | ((uint32_t)(p[0] & 0x3F) << 6) | (p[1] & 0x3F); p += 2;
+    } else if (cp >= 0x80) cp = '?';
+    *pp = (const char *)p;
+    return cp;
+}
+
+int gfx_text(int x, int y, const char *s, uint32_t fg, int64_t bg) {
+    while (*s) { uint32_t cp = u8_next(&s); gfx_glyph(x, y, cp, fg, bg); x += 8; }
+    return x;
+}
+void gfx_text_scaled(int x, int y, const char *s, uint32_t fg, int scale) {
+    while (*s) {
+        uint32_t cp = u8_next(&s);
+        int gi = glyph_index(cp);
+        if (gi >= 0)
+            for (int r = 0; r < 16; r++)
+                for (int c = 0; c < 8; c++)
+                    if (font_bits[gi][r] & (0x80 >> c)) gfx_rect(x + c * scale, y + r * scale, scale, scale, fg);
+        x += 8 * scale;
+    }
+}
+
+int gfx_text_w(const char *s) {
+    int n = 0;
+    while (*s) { u8_next(&s); n++; }
+    return n * 8;
+}
+
+void gfx_present(void) {
+    if (!bb) return;
+    for (int y = 0; y < H; y++) {
+        const uint32_t *src = bb + y * W;
+        uint8_t *dst = fb + (uint32_t)y * fb_pitch;
+        uint32_t n = (uint32_t)W;
+        __asm__ volatile("rep movsl" : "+S"(src), "+D"(dst), "+c"(n) : : "memory");
+    }
+}

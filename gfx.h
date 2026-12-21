@@ -1,0 +1,22 @@
+#ifndef GFX_H
+#define GFX_H
+#include <stdint.h>
+struct fbinfo { uint32_t addr, pitch, w, h; uint8_t bpp, type; };   /* кадровий буфер від завантажувача */
+enum { GFX_OK = 0, GFX_ENODEV = -1, GFX_EFORMAT = -2, GFX_ENOMEM = -3, GFX_ENOPAGING = -4 };
+
+int  gfx_init(const struct fbinfo *fb);    /* fb = 0: самі вмикаємо режим 1024x768 (Bochs/QEMU VBE) */
+void gfx_exit(void);                       /* повернутись у текстовий режим (якщо можливо) */
+int  gfx_can_exit(void);
+int  gfx_w(void);
+int  gfx_h(void);
+void gfx_clip(int x, int y, int w, int h);
+void gfx_noclip(void);
+void gfx_rect(int x, int y, int w, int h, uint32_t c);
+void gfx_frame(int x, int y, int w, int h, uint32_t c);
+void gfx_pixel(int x, int y, uint32_t c);
+void gfx_glyph(int x, int y, uint32_t cp, uint32_t fg, int64_t bg);   /* bg < 0 - прозорий фон */
+int  gfx_text(int x, int y, const char *utf8, uint32_t fg, int64_t bg);  /* повертає x після тексту */
+int  gfx_text_w(const char *utf8);
+void gfx_text_scaled(int x, int y, const char *utf8, uint32_t fg, int scale);
+void gfx_present(void);                    /* показати задній буфер на екрані */
+#endif

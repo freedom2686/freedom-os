@@ -59,7 +59,8 @@ uint32_t paging_new_space(void) {
     uint32_t *d = (uint32_t *)pmm_alloc();
     if (!d) return 0;
     zero_page(d);
-    for (uint32_t i = 0; i < kern_pdes; i++) d[i] = pd[i];   /* ядро видно в кожному просторі */
+    for (uint32_t i = 0; i < 1024; i++)                      /* ядро (RAM, кадровий буфер...) видно в кожному просторі */
+        if (i != USER_PDE) d[i] = pd[i];
     return (uint32_t)d;
 }
 

@@ -1,6 +1,10 @@
 # Multiboot-заголовок + точка входу. Завантажує GRUB або QEMU (-kernel).
 .set MAGIC,    0x1BADB002
+.ifdef GFX
+.set FLAGS,    6        # біт 1: інформація про пам'ять; біт 2: просимо від GRUB графічний режим
+.else
 .set FLAGS,    2        # біт 1: просимо інформацію про пам'ять
+.endif
 .set CHECKSUM, -(MAGIC + FLAGS)
 
 .section .multiboot
@@ -8,6 +12,10 @@
 .long MAGIC
 .long FLAGS
 .long CHECKSUM
+.ifdef GFX
+.long 0, 0, 0, 0, 0     # поля адрес (не використовуються)
+.long 0, 1024, 768, 32  # лінійний графічний режим 1024x768x32
+.endif
 
 .section .bss
 .align 16

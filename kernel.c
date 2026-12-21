@@ -1,4 +1,4 @@
-/* Freedom OS 0.9: + драйвер диска ATA і збереження файлів (два слоти, CRC, автозбереження).
+/* Freedom OS 1.1: + зміна розміру вікон; 1.0: графічна стільниця (вікна, миша), кирилиця (UTF-8) і українська розкладка.
  * Увага: текстовий режим VGA знає лише CP437, тому весь вивід англійською. */
 #include <stdint.h>
 #include <stddef.h>
@@ -7,6 +7,9 @@
 #include "fs.h"
 #include "ata.h"
 #include "persist.h"
+#include "console.h"
+#include "gfx.h"
+#include "gui.h"
 
 #define VGA_W 80
 #define VGA_H 25
@@ -37,30 +40,76 @@ static int kstartswith(const char *s, const char *p) {
     return 1;
 }
 
-/* ---------- екран ---------- */
+/* ---------- екран: тіньовий буфер консолі 80x25 ----------
+ * Усе, що друкує ядро, потрапляє в shadow[][]. У текстовому режимі воно дзеркалиться у VGA-пам'ять
+ * (де є лише латиниця), у графічному - малюється вікном "Термінал" (там працює й кирилиця).
+ * Вхідні байти розбираються як UTF-8. */
+static struct cell shadow[VGA_H][VGA_W];
+static volatile int con_dirty = 1;
+int gui_active = 0;                             /* 1 - увімкнено графічну стільницю */
+static uint32_t u8cp = 0;
+static int u8need = 0;
+
 static void update_cursor(void) {
+    if (gui_active) return;
     uint16_t pos = (uint16_t)(row * VGA_W + col);
     outb(0x3D4, 14); outb(0x3D5, (uint8_t)(pos >> 8));
     outb(0x3D4, 15); outb(0x3D5, (uint8_t)(pos & 0xFF));
 }
+static void vga_put(int x, int y, uint32_t cp, uint8_t attr) {
+    VGA[y * VGA_W + x] = ((uint16_t)attr << 8) | (uint8_t)(cp < 0x80 ? cp : '?');
+}
+void con_set(int x, int y, uint32_t cp, uint8_t attr) {
+    if (x < 0 || x >= VGA_W || y < 0 || y >= VGA_H) return;
+    shadow[y][x].cp = (uint16_t)cp; shadow[y][x].attr = attr;
+    con_dirty = 1;
+    if (!gui_active) vga_put(x, y, cp, attr);
+}
+const struct cell *con_cell(int x, int y) { return &shadow[y][x]; }
+void con_cursor(int *x, int *y) { *x = (int)col; *y = (int)row; }
+int con_take_dirty(void) { int d = con_dirty; con_dirty = 0; return d; }
+void con_repaint_text(void) {
+    for (int y = 0; y < VGA_H; y++)
+        for (int x = 0; x < VGA_W; x++) vga_put(x, y, shadow[y][x].cp ? shadow[y][x].cp : ' ', shadow[y][x].attr);
+    update_cursor();
+}
 static void scroll(void) {
     for (size_t y = 2; y < VGA_H; y++)
-        for (size_t x = 0; x < VGA_W; x++)
-            VGA[(y - 1) * VGA_W + x] = VGA[y * VGA_W + x];
-    for (size_t x = 0; x < VGA_W; x++)
-        VGA[(VGA_H - 1) * VGA_W + x] = ((uint16_t)color << 8) | ' ';
+        for (size_t x = 0; x < VGA_W; x++) {
+            shadow[y - 1][x].cp = shadow[y][x].cp;
+            shadow[y - 1][x].attr = shadow[y][x].attr;
+        }
+    for (size_t x = 0; x < VGA_W; x++) { shadow[VGA_H - 1][x].cp = ' '; shadow[VGA_H - 1][x].attr = color; }
     row = VGA_H - 1;
+    con_dirty = 1;
+    if (!gui_active)
+        for (int y = 1; y < VGA_H; y++)
+            for (int x = 0; x < VGA_W; x++) vga_put(x, y, shadow[y][x].cp, shadow[y][x].attr);
 }
-static void putc_unlocked(char c) {
-    if (c == '\n') { col = 0; row++; }
-    else if (c == '\b') {
-        if (col > 0) { col--; VGA[row * VGA_W + col] = ((uint16_t)color << 8) | ' '; }
+static void putc_unlocked(char ch) {
+    uint8_t b = (uint8_t)ch;
+    uint32_t cp;
+    if (u8need > 0) {                            /* продовження багатобайтового символу */
+        if ((b & 0xC0) == 0x80) {
+            u8cp = (u8cp << 6) | (b & 0x3F);
+            if (--u8need > 0) return;
+            cp = u8cp;
+        } else { u8need = 0; cp = b < 0x80 ? b : '?'; }
+    } else if (b < 0x80) cp = b;
+    else if ((b & 0xE0) == 0xC0) { u8cp = b & 0x1F; u8need = 1; return; }
+    else if ((b & 0xF0) == 0xE0) { u8cp = b & 0x0F; u8need = 2; return; }
+    else if ((b & 0xF8) == 0xF0) { u8cp = b & 0x07; u8need = 3; return; }
+    else cp = '?';
+    if (cp == '\n') { col = 0; row++; }
+    else if (cp == '\b') {
+        if (col > 0) { col--; con_set((int)col, (int)row, ' ', color); }
     } else {
-        VGA[row * VGA_W + col] = ((uint16_t)color << 8) | (uint8_t)c;
+        con_set((int)col, (int)row, cp > 0xFFFF ? '?' : cp, color);
         if (++col >= VGA_W) { col = 0; row++; }
     }
     if (row >= VGA_H) scroll();
     update_cursor();
+    con_dirty = 1;
 }
 static void putc(char c) { uint32_t f = irq_save(); putc_unlocked(c); irq_restore(f); }
 static void puts(const char *s) {            /* рядок виводиться атомарно */
@@ -81,7 +130,8 @@ static void put_hex(uint32_t v) {
     puts(b);
 }
 static void clear(void) {
-    for (size_t i = VGA_W; i < VGA_W * VGA_H; i++) VGA[i] = ((uint16_t)color << 8) | ' ';
+    for (int y = 1; y < VGA_H; y++)
+        for (int x = 0; x < VGA_W; x++) con_set(x, y, ' ', color);
     row = 1; col = 0;
     update_cursor();
 }
@@ -198,11 +248,37 @@ static volatile char kb_buf[KB_SZ];
 static volatile uint32_t kb_head = 0, kb_tail = 0;
 
 static volatile int fg_interrupt = 0;       /* натиснуто Ctrl+C */
+static int kb_ua = 0;                       /* 1 - українська розкладка (працює у графічному режимі) */
+int kb_is_ua(void) { return kb_ua; }
+
+/* Українська розкладка (ЙЦУКЕН): кодова точка за скан-кодом клавіші в стандартній US-розкладці */
+static const uint16_t ua_map[58] = {
+    [0x10] = 0x439, [0x11] = 0x446, [0x12] = 0x443, [0x13] = 0x43A, [0x14] = 0x435, [0x15] = 0x43D,
+    [0x16] = 0x433, [0x17] = 0x448, [0x18] = 0x449, [0x19] = 0x437, [0x1A] = 0x445, [0x1B] = 0x457,
+    [0x1E] = 0x444, [0x1F] = 0x456, [0x20] = 0x432, [0x21] = 0x430, [0x22] = 0x43F, [0x23] = 0x440,
+    [0x24] = 0x43E, [0x25] = 0x43B, [0x26] = 0x434, [0x27] = 0x436, [0x28] = 0x454, [0x2B] = 0x491,
+    [0x2C] = 0x44F, [0x2D] = 0x447, [0x2E] = 0x441, [0x2F] = 0x43C, [0x30] = 0x438, [0x31] = 0x442,
+    [0x32] = 0x44C, [0x33] = 0x431, [0x34] = 0x44E,
+};
+static uint32_t ua_upper(uint32_t cp) {
+    if (cp >= 0x430 && cp <= 0x44F) return cp - 0x20;
+    if (cp == 0x454 || cp == 0x456 || cp == 0x457) return cp - 0x50;
+    if (cp == 0x491) return 0x490;
+    return cp;
+}
+
+static void kb_push(char c) {
+    if (sched_deliver_key(c)) return;      /* процес, що чекає на клавішу, отримує її першим */
+    uint32_t next = (kb_head + 1) % KB_SZ;
+    if (next != kb_tail) { kb_buf[kb_head] = c; kb_head = next; }
+}
 
 static void keyboard_irq(void) {
-    static int shift = 0, ctrl = 0;
+    static int shift = 0, ctrl = 0, alt = 0;
     uint8_t sc = inb(0x60);
-    if (sc == 0x2A || sc == 0x36) { shift = 1; return; }
+    if (sc == 0x38) { alt = 1; if (shift && gui_active) kb_ua ^= 1; return; }       /* Alt+Shift: розкладка */
+    if (sc == 0xB8) { alt = 0; return; }
+    if (sc == 0x2A || sc == 0x36) { shift = 1; if (alt && gui_active) kb_ua ^= 1; return; }
     if (sc == 0xAA || sc == 0xB6) { shift = 0; return; }
     if (sc == 0x1D) { ctrl = 1; return; }
     if (sc == 0x9D) { ctrl = 0; return; }
@@ -210,9 +286,18 @@ static void keyboard_irq(void) {
     char c = shift ? map_s[sc] : map_n[sc];
     if (!c) return;
     if (ctrl && (c == 'c' || c == 'C')) { fg_interrupt = 1; return; }
-    if (sched_deliver_key(c)) return;      /* процес, що чекає на клавішу, отримує її першим */
-    uint32_t next = (kb_head + 1) % KB_SZ;
-    if (next != kb_tail) { kb_buf[kb_head] = c; kb_head = next; }
+    int to_gui = gui_active && !gui_focus_terminal();
+    if (ctrl && (c == 's' || c == 'S')) { if (to_gui) gui_key_push(0x13); return; }
+    uint32_t cp = (uint8_t)c;
+    if (kb_ua && gui_active) {
+        if (sc == 0x29) cp = shift ? '~' : '\'';
+        else if (sc == 0x35) cp = shift ? ',' : '.';
+        else if (ua_map[sc]) { cp = ua_map[sc]; if (shift) cp = ua_upper(cp); }
+    }
+    uint8_t bytes[2]; int n = 0;
+    if (cp < 0x80) bytes[n++] = (uint8_t)cp;
+    else { bytes[n++] = (uint8_t)(0xC0 | (cp >> 6)); bytes[n++] = (uint8_t)(0x80 | (cp & 0x3F)); }
+    for (int k = 0; k < n; k++) { if (to_gui) gui_key_push(bytes[k]); else kb_push((char)bytes[k]); }
 }
 
 static char getchar(void) {
@@ -377,10 +462,12 @@ uint32_t interrupt_handler(struct regs *r) {
             puts(r->err_code & 2 ? "write)" : "read)");
         }
         puts("\nSystem halted.\n");
+        if (gui_active) gui_panic_render();            /* без цього екран стільниці просто завмер би */
         for (;;) __asm__ volatile("cli; hlt");
     }
     uint32_t irq = r->int_no - 32;
     if (irq == 1) keyboard_irq();
+    else if (irq == 12) mouse_irq();
     if (irq >= 8) outb(0xA0, 0x20);        /* EOI */
     outb(0x20, 0x20);
     uint32_t esp = (uint32_t)r;            /* стек, з якого продовжимо після iret */
@@ -390,7 +477,15 @@ uint32_t interrupt_handler(struct regs *r) {
 
 /* ---------- пам'ять ---------- */
 extern uint8_t kernel_end[];
-struct mbinfo { uint32_t flags, mem_lower, mem_upper; };
+struct mbinfo {
+    uint32_t flags, mem_lower, mem_upper;
+    uint32_t pad[19];                            /* поля 12..87, які нам не потрібні */
+    uint32_t fb_addr_lo, fb_addr_hi, fb_pitch, fb_width, fb_height;
+    uint8_t fb_bpp, fb_type;
+};
+static struct fbinfo boot_fb;                    /* графічний режим, який встановив GRUB (ISO-збірка) */
+static int boot_fb_ok = 0;
+uint32_t sys_ram_kb = 0;
 #define MB 0x100000u
 static uint32_t ram_top = 0, heap_size = 0;
 static int paging_on = 0;
@@ -405,6 +500,7 @@ static void mem_init(uint32_t magic, struct mbinfo *mbi) {
     uint32_t up = mbi->mem_upper;
     if (up > 255 * 1024) up = 255 * 1024;          /* ліміт 256 МБ */
     ram_top = MB + up * 1024;
+    sys_ram_kb = ram_top / 1024;
     uint32_t frames = ram_top / FRAME_SIZE;
     uint8_t *bitmap = (uint8_t *)align_up((uint32_t)kernel_end);
     uint32_t bm_end = align_up((uint32_t)bitmap + (frames + 7) / 8);
@@ -562,13 +658,27 @@ static int ata_rd(uint32_t lba, uint32_t n, void *b) { return ata_read(lba, n, b
 static int ata_wr(uint32_t lba, uint32_t n, const void *b) { return ata_write(lba, n, b); }
 static struct blockdev ata_bd = { 0, ata_rd, ata_wr };
 
+/* Запис на диск можуть ініціювати і шелл, і стільниця: тримаємо простий замок, щоб не писали одночасно */
+static volatile int sync_busy = 0;
+static int sync_lock(void) {
+    uint32_t f = irq_save();
+    int ok = !sync_busy;
+    if (ok) sync_busy = 1;
+    irq_restore(f);
+    return ok;
+}
+static void sync_unlock(void) { sync_busy = 0; }
+
 static void autosync(void) {                     /* викликається перед кожним запрошенням, якщо файли змінилися */
     if (!persist_ready() || fs_generation() == synced_gen) return;
+    if (!sync_lock()) return;                    /* хтось уже пише; зміни підхопить наступний виклик */
     uint32_t g = fs_generation();
     int r = persist_sync();
     synced_gen = g;
+    sync_unlock();
     if (r != PST_OK) { puts("[disk] save failed: "); puts(persist_strerror(r)); putc('\n'); }
 }
+void sys_autosync(void) { autosync(); }          /* для стільниці */
 
 static void prompt(void) {
     autosync();
@@ -775,8 +885,10 @@ static void cmd_disk(void) {
 
 static void cmd_sync(void) {
     if (!persist_ready()) { puts("No formatted disk to save to (see disk)\n"); return; }
+    while (!sync_lock()) __asm__ volatile("hlt");
     int r = persist_sync();
     synced_gen = fs_generation();
+    sync_unlock();
     if (r == PST_OK) { puts("Saved (version "); put_dec(persist_seq()); puts(")\n"); }
     else { puts("Save failed: "); puts(persist_strerror(r)); putc('\n'); }
 }
@@ -789,9 +901,16 @@ static void cmd_format(const char *arg) {
         puts(" MB) and turns it into a Freedom OS volume.\nType 'format yes' to continue.\n");
         return;
     }
+    while (!sync_lock()) __asm__ volatile("hlt");
     int r = persist_format();
+    sync_unlock();
     if (r == PST_OK) { synced_gen = fs_generation(); puts("Disk formatted. Files are now saved automatically.\n"); }
     else { puts("Format failed: "); puts(persist_strerror(r)); putc('\n'); }
+}
+
+static void cmd_gui(void) {
+    int r = gui_start(boot_fb_ok ? &boot_fb : 0);
+    if (r != GUI_OK) { puts("Cannot start the desktop: "); puts(gui_strerror(r)); putc('\n'); }
 }
 
 static void cmd_memtest(void) {
@@ -816,6 +935,9 @@ static void reboot(void) {
     outb(0x64, 0xFE);
 }
 
+/* для меню стільниці: зберегти файли і перезавантажити */
+void sys_reboot(void) { autosync(); reboot(); }
+
 static void run(const char *cmd) {
     task_reap();
     if (kstrlen(cmd) == 0) return;
@@ -832,6 +954,7 @@ static void run(const char *cmd) {
              "  ps, kill <id>  list / stop tasks and processes\n"
              "  run <prog> [args] [&]   run a user-mode program\n"
              "  <prog> [args]  programs from /bin run by name (help prog)\n"
+             "  gui            start the graphical desktop (mouse, Ukrainian input)\n"
              "  crash          trigger a kernel exception (test)\n");
     } else if (!kstrcmp(cmd, "help prog")) {
         puts("User programs in /bin (run in ring 3):\n"
@@ -893,6 +1016,8 @@ static void run(const char *cmd) {
         puts("/\n"); tree(0, 1);
     } else if (!kstrcmp(word, "df")) {
         cmd_df();
+    } else if (!kstrcmp(word, "gui")) {
+        cmd_gui();
     } else if (!kstrcmp(word, "disk")) {
         cmd_disk();
     } else if (!kstrcmp(word, "sync")) {
@@ -935,7 +1060,7 @@ static void run(const char *cmd) {
         __asm__ volatile("xor %%edx, %%edx\n mov $1, %%eax\n xor %%ecx, %%ecx\n div %%ecx"
                          : : : "eax", "ecx", "edx");
     } else if (!kstrcmp(cmd, "about")) {
-        puts("Freedom OS 0.9 - x86 teaching kernel (IRQ, paging, tasks, fs, ring 3, syscalls, disk)\n");
+        puts("Freedom OS 1.1 - x86 teaching kernel (IRQ, paging, tasks, fs, ring 3, disk, GUI)\n");
     } else if (!kstrcmp(cmd, "reboot")) {
         autosync();
         reboot();
@@ -953,6 +1078,12 @@ static void run(const char *cmd) {
 }
 
 void kernel_main(uint32_t magic, struct mbinfo *mbi) {
+    if (magic == 0x2BADB002 && (mbi->flags & (1u << 12)) && mbi->fb_type == 1 && mbi->fb_bpp == 32 && !mbi->fb_addr_hi) {
+        boot_fb.addr = mbi->fb_addr_lo; boot_fb.pitch = mbi->fb_pitch;
+        boot_fb.w = mbi->fb_width; boot_fb.h = mbi->fb_height;
+        boot_fb.bpp = mbi->fb_bpp; boot_fb.type = mbi->fb_type;
+        boot_fb_ok = 1;
+    }
     clear();
     gdt_init();
     idt_init();
@@ -961,11 +1092,12 @@ void kernel_main(uint32_t magic, struct mbinfo *mbi) {
     mem_init(magic, mbi);
     sched_init();
     bar_fill(0x1F);
-    bar_put(1, "Freedom OS 0.9", 0x1F);
+    bar_put(1, "Freedom OS 1.1", 0x1F);
     fs_init();
     __asm__ volatile("sti");
-    puts("Freedom OS 0.9 booted. Type help.\n\n");
+    puts("Freedom OS 1.1 booted. Type help.\n\n");
     storage_init();
+    if (boot_fb_ok) cmd_gui();                   /* графічний режим від GRUB: стільниця одразу */
     char buf[128];
     size_t len = 0;
     prompt();
@@ -978,8 +1110,11 @@ void kernel_main(uint32_t magic, struct mbinfo *mbi) {
             len = 0;
             prompt();
         } else if (c == '\b') {
-            if (len > 0) { len--; putc('\b'); }
-        } else if (len < sizeof(buf) - 1 && c >= 32) {
+            if (len > 0) {                       /* видалити цілий символ UTF-8 */
+                do { len--; } while (len > 0 && ((uint8_t)buf[len] & 0xC0) == 0x80);
+                putc('\b');
+            }
+        } else if (len < sizeof(buf) - 1 && (uint8_t)c >= 32 && (uint8_t)c != 127) {
             buf[len++] = c;
             putc(c);
         }
