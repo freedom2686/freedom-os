@@ -1,6 +1,12 @@
 CC = gcc
-CFLAGS  = -m32 -ffreestanding -fno-pic -fno-pie -fno-stack-protector -fno-tree-loop-distribute-patterns -mno-mmx -mno-sse -O2 -Wall -Wextra
-UCFLAGS = $(CFLAGS) -fno-asynchronous-unwind-tables
+# -mno-red-zone обов'язковий: переривання пишуть у стек одразу під RSP. Обрізання вказівника до 32 біт - помилка, а не попередження.
+BASE    = -m64 -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -ffreestanding -fno-stack-protector -fcf-protection=none \
+          -fno-tree-loop-distribute-patterns -fno-asynchronous-unwind-tables -O2 -Wall -Wextra \
+          -Werror=pointer-to-int-cast -Werror=int-to-pointer-cast
+CFLAGS  = $(BASE) -fno-pic -fno-pie
+# Програми живуть вище 2 ГБ, тож адресують дані відносно RIP
+UCFLAGS = $(BASE) -fpie
+LDFLAGS = -m elf_x86_64 -z noexecstack -z max-page-size=0x1000
 
 OBJS  = boot.o isr.o kernel.o pmm.o heap.o paging.o sched.o fs.o progs.o ata.o persist.o font.o gfx.o gui.o \
         klib.o pci.o e1000.o rtl8139.o crypto.o wifi.o wifi_sim.o net.o http.o html.o browser.o netui.o \
@@ -11,7 +17,7 @@ UBINS = user/hello.bin user/count.bin user/spin.bin user/evil.bin user/priv.bin 
 all: freedom.bin
 
 %.o: %.s
-	as --32 $< -o $@
+	as --64 $< -o $@
 
 %.o: %.c $(HDRS)
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -20,18 +26,21 @@ progs.o: $(UBINS)
 
 user/%.bin: user/%.c user/ulib.h user/user.ld
 	$(CC) $(UCFLAGS) -c user/$*.c -o user/$*.o
-	ld -m elf_i386 -z noexecstack -T user/user.ld -o user/$*.elf user/$*.o
+	ld $(LDFLAGS) -T user/user.ld -o user/$*.elf user/$*.o
 	objcopy -O binary user/$*.elf $@
 
+# Код 64-бітний, але файл перепаковуємо в ELF32: qemu -kernel не приймає ELF64 для Multiboot 1
 freedom.bin: $(OBJS) linker.ld
-	ld -m elf_i386 -z noexecstack -T linker.ld -o freedom.bin $(OBJS)
+	ld $(LDFLAGS) -T linker.ld -o freedom.elf $(OBJS)
+	objcopy -O elf32-i386 freedom.elf freedom.bin
 
 # Образ ISO (GRUB сам вмикає графічний режим 1024x768 - так система стартує на справжньому ПК)
 boot_gfx.o: boot.s
-	as --32 --defsym GFX=1 boot.s -o boot_gfx.o
+	as --64 --defsym GFX=1 boot.s -o boot_gfx.o
 
 freedom-gfx.bin: boot_gfx.o $(filter-out boot.o,$(OBJS)) linker.ld
-	ld -m elf_i386 -z noexecstack -T linker.ld -o freedom-gfx.bin boot_gfx.o $(filter-out boot.o,$(OBJS))
+	ld $(LDFLAGS) -T linker.ld -o freedom-gfx.elf boot_gfx.o $(filter-out boot.o,$(OBJS))
+	objcopy -O elf32-i386 freedom-gfx.elf freedom-gfx.bin
 
 iso: freedom.iso
 
@@ -43,7 +52,7 @@ freedom.iso: freedom-gfx.bin iso/grub.cfg
 
 # Мережа QEMU: віртуальна карта (NIC=e1000, e1000e або rtl8139) за NAT, адресу дає вбудований DHCP
 NIC    = e1000
-QEMU   = qemu-system-i386 -nic user,model=$(NIC)
+QEMU   = qemu-system-x86_64 -nic user,model=$(NIC)
 
 run-iso: freedom.iso disk.img
 	$(QEMU) -cdrom freedom.iso -drive file=disk.img,format=raw,if=ide
@@ -70,8 +79,8 @@ test:
 	gcc -O1 -g -Wall -fsanitize=address,undefined tests/test_asn1.c asn1.c -o tests/test_asn1 && ./tests/test_asn1
 	gcc -O1 -g -Wall -fsanitize=address,undefined tests/test_x509.c x509.c asn1.c rsa.c p256.c bignum.c crypto.c -o tests/test_x509 && ./tests/test_x509
 	gcc -O1 -g -Wall -fsanitize=address,undefined tests/test_roots.c roots.c x509.c asn1.c rsa.c p256.c bignum.c crypto.c -o tests/test_roots && ./tests/test_roots
-	gcc -O1 -g -Wall -Wno-int-to-pointer-cast -no-pie -fsanitize=address,undefined tests/test_gui.c gfx.c font.c fs.c heap.c -o tests/test_gui && ./tests/test_gui
+	gcc -O1 -g -Wall -fsanitize=address,undefined tests/test_gui.c gfx.c font.c fs.c heap.c -o tests/test_gui && ./tests/test_gui
 
 clean:
 	rm -rf iso/root freedom.iso
-	rm -f *.o freedom.bin freedom-gfx.bin tests/test_mem tests/test_fs tests/test_persist tests/test_crypto tests/test_web tests/test_net tests/test_bignum tests/test_p256 tests/test_rsa tests/test_x25519 tests/test_asn1 tests/test_x509 tests/test_p384 tests/test_roots tests/test_gui user/*.o user/*.elf user/*.bin
+	rm -f *.o *.elf freedom.bin freedom-gfx.bin tests/test_mem tests/test_fs tests/test_persist tests/test_crypto tests/test_web tests/test_net tests/test_bignum tests/test_p256 tests/test_rsa tests/test_x25519 tests/test_asn1 tests/test_x509 tests/test_p384 tests/test_roots tests/test_gui user/*.o user/*.elf user/*.bin

@@ -1,7 +1,7 @@
 #ifndef GFX_H
 #define GFX_H
 #include <stdint.h>
-struct fbinfo { uint32_t addr, pitch, w, h; uint8_t bpp, type; };   /* кадровий буфер від завантажувача */
+struct fbinfo { uintptr_t addr; uint32_t pitch, w, h; uint8_t bpp, type; };   /* кадровий буфер від завантажувача */
 enum { GFX_OK = 0, GFX_ENODEV = -1, GFX_EFORMAT = -2, GFX_ENOMEM = -3, GFX_ENOPAGING = -4 };
 
 int  gfx_init(const struct fbinfo *fb);    /* fb = 0: самі вмикаємо режим 1024x768 (Bochs/QEMU VBE) */

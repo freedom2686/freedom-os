@@ -1,5 +1,6 @@
 /* Драйвер ATA (IDE) у режимі PIO, адресація LBA28, первинний канал, пристрій master.
  * Працює опитуванням (без переривань). Читає й пише по 512 байт на сектор. */
+#include <stddef.h>
 #include "ata.h"
 
 #define ATA_DATA   0x1F0
@@ -24,10 +25,10 @@ static char model[41];
 
 static inline void outb(uint16_t p, uint8_t v) { __asm__ volatile("outb %0, %1" : : "a"(v), "Nd"(p)); }
 static inline uint8_t inb(uint16_t p) { uint8_t v; __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"(p)); return v; }
-static inline void insw(uint16_t port, void *addr, uint32_t n) {
+static inline void insw(uint16_t port, void *addr, size_t n) {          /* size_t: rep рахує за всім RCX */
     __asm__ volatile("rep insw" : "+D"(addr), "+c"(n) : "d"(port) : "memory");
 }
-static inline void outsw(uint16_t port, const void *addr, uint32_t n) {
+static inline void outsw(uint16_t port, const void *addr, size_t n) {
     __asm__ volatile("rep outsw" : "+S"(addr), "+c"(n) : "d"(port) : "memory");
 }
 

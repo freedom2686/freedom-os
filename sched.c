@@ -1,8 +1,8 @@
 /* Витісняюча багатозадачність і процеси користувача.
  * Контекст задачі = кадр переривання на її стеку ядра. Таймер (IRQ0) або системний виклик
- * викликає pick_next(), яка повертає стек наступної задачі; isr_common завантажує його в ESP
- * і робить iret - це і є перемикання. Для процесів ring 3 додатково перемикаємо CR3
- * (власний адресний простір) і TSS.esp0 (стек ядра для наступного переривання). */
+ * викликає pick_next(), яка повертає стек наступної задачі; isr_common завантажує його в RSP
+ * і робить iretq - це і є перемикання. Для процесів ring 3 додатково перемикаємо CR3
+ * (власний адресний простір) і TSS.rsp0 (стек ядра для наступного переривання). */
 #include "sched.h"
 #include "mem.h"
 
@@ -11,7 +11,7 @@ static int cur = 0;
 volatile int sched_shell_idle = 0;
 static uint32_t now = 0;
 static int urgent_id = -1;            /* задача, яку розбудила термінова подія: піде поза чергою */
-static uint32_t kernel_cr3 = 0, active_cr3 = 0;
+static uintptr_t kernel_cr3 = 0, active_cr3 = 0;
 
 /* ---------- статус-бар ---------- */
 extern void con_set(int x, int y, uint32_t cp, uint8_t attr);   /* kernel.c: тіньова консоль */
@@ -76,9 +76,9 @@ void sched_init(void) {
 }
 
 /* tick=1: виклик з таймера (рахуємо час); tick=0: перемикання з системного виклику */
-static uint32_t pick_next(uint32_t cur_esp, int tick) {
+static uintptr_t pick_next(uintptr_t cur_rsp, int tick) {
     if (tick) { now++; tasks[cur].runtime++; }
-    tasks[cur].esp = cur_esp;
+    tasks[cur].rsp = cur_rsp;
     for (int i = 0; i < MAX_TASKS; i++)
         if (tasks[i].state == T_SLEEPING && (int32_t)(now - tasks[i].wake) >= 0)
             tasks[i].state = T_READY;
@@ -95,21 +95,21 @@ static uint32_t pick_next(uint32_t cur_esp, int tick) {
     urgent_id = -1;
     if (next >= 0) cur = next;
     struct task *t = &tasks[cur];
-    if (t->is_user) tss_set_esp0(t->kstack_top);      /* куди CPU переключиться при перериванні з ring 3 */
-    uint32_t want = t->cr3 ? t->cr3 : kernel_cr3;
+    if (t->is_user) tss_set_rsp0(t->kstack_top);      /* куди CPU переключиться при перериванні з ring 3 */
+    uintptr_t want = t->cr3 ? t->cr3 : kernel_cr3;
     if (want && want != active_cr3) { paging_switch(want); active_cr3 = want; }
-    return t->esp;                                    /* шелл завжди READY, тож є куди повернутись */
+    return t->rsp;                                    /* шелл завжди READY, тож є куди повернутись */
 }
 
-uint32_t schedule(uint32_t cur_esp) { return pick_next(cur_esp, 1); }
-uint32_t sched_yield_esp(uint32_t esp) { return pick_next(esp, 0); }
+uintptr_t schedule(uintptr_t cur_rsp) { return pick_next(cur_rsp, 1); }
+uintptr_t sched_yield_rsp(uintptr_t rsp) { return pick_next(rsp, 0); }
 uint32_t sched_now(void) { return now; }
-uint32_t sched_cur_cr3(void) { return tasks[cur].cr3; }
+uintptr_t sched_cur_cr3(void) { return tasks[cur].cr3; }
 
-uint32_t sched_exit_current(uint32_t esp) {
+uintptr_t sched_exit_current(uintptr_t rsp) {
     slot_clear(cur);
     tasks[cur].state = T_ZOMBIE;
-    return pick_next(esp, 0);
+    return pick_next(rsp, 0);
 }
 
 void sched_wake(int id, int urgent) {
@@ -120,26 +120,26 @@ void sched_wake(int id, int urgent) {
     if (urgent && id != cur) urgent_id = id;
     irq_restore(f);
 }
-uint32_t sched_irq_exit(uint32_t esp) { return urgent_id >= 0 ? pick_next(esp, 0) : esp; }
+uintptr_t sched_irq_exit(uintptr_t rsp) { return urgent_id >= 0 ? pick_next(rsp, 0) : rsp; }
 
-uint32_t sched_sleep_current(uint32_t esp, uint32_t ticks) {
-    if (tasks[cur].wake_pending) { tasks[cur].wake_pending = 0; return esp; }
+uintptr_t sched_sleep_current(uintptr_t rsp, uint32_t ticks) {
+    if (tasks[cur].wake_pending) { tasks[cur].wake_pending = 0; return rsp; }
     tasks[cur].wake = now + ticks;
     tasks[cur].state = T_SLEEPING;
-    return pick_next(esp, 0);
+    return pick_next(rsp, 0);
 }
 
-uint32_t sched_wait_key(uint32_t esp) {
+uintptr_t sched_wait_key(uintptr_t rsp) {
     tasks[cur].state = T_WAITKEY;
-    return pick_next(esp, 0);
+    return pick_next(rsp, 0);
 }
 
 /* Викликається з обробника клавіатури: клавішу отримує перший процес, що чекає на неї.
- * Результат getc() кладемо прямо в збережений EAX процесу - повторювати виклик не треба. */
+ * Результат getc() кладемо прямо в збережений RAX процесу - повторювати виклик не треба. */
 int sched_deliver_key(char c) {
     for (int i = 1; i < MAX_TASKS; i++) {
         if (tasks[i].state != T_WAITKEY) continue;
-        ((struct regs *)tasks[i].esp)->eax = (uint32_t)(uint8_t)c;
+        ((struct regs *)tasks[i].rsp)->rax = (uint8_t)c;
         tasks[i].state = T_READY;
         return 1;
     }
@@ -166,20 +166,21 @@ int task_create(const char *name, void (*fn)(void *), void *arg) {
     uint8_t *stack = kmalloc(STACK_SIZE);
     if (!stack) { irq_restore(f); return -2; }
 
-    uint32_t *top = (uint32_t *)(stack + STACK_SIZE);
-    *--top = (uint32_t)arg;                           /* аргумент fn */
-    *--top = (uint32_t)task_exit;                     /* адреса повернення fn */
-    struct regs *r = (struct regs *)((uint8_t *)top - sizeof(struct regs));
-    uint32_t *w = (uint32_t *)r;
-    for (unsigned i = 0; i < sizeof(*r) / 4; i++) w[i] = 0;
-    r->ds = r->es = r->fs = r->gs = 0x10;
-    r->eip = (uint32_t)fn;
+    uint64_t *top = (uint64_t *)(stack + STACK_SIZE);
+    *--top = (uintptr_t)task_exit;                    /* адреса повернення fn */
+    struct regs *r = (struct regs *)(stack + STACK_SIZE - 16) - 1;
+    uint64_t *w = (uint64_t *)r;
+    for (unsigned i = 0; i < sizeof(*r) / 8; i++) w[i] = 0;
+    r->rdi = (uintptr_t)arg;                          /* перший аргумент fn */
+    r->rip = (uintptr_t)fn;
     r->cs = 0x08;
-    r->eflags = 0x202;                                /* IF=1: задача сама витісняється таймером */
+    r->rflags = 0x202;                                /* IF=1: задача сама витісняється таймером */
+    r->rsp = (uintptr_t)top;                          /* як одразу після call: RSP % 16 == 8 */
+    r->ss = 0x10;
 
     struct task *t = &tasks[id];
-    t->stack = stack; t->esp = (uint32_t)r; t->wake = 0; t->wake_pending = 0; t->runtime = 0;
-    t->kstack_top = (uint32_t)(stack + STACK_SIZE);
+    t->stack = stack; t->rsp = (uintptr_t)r; t->wake = 0; t->wake_pending = 0; t->runtime = 0;
+    t->kstack_top = (uintptr_t)(stack + STACK_SIZE);
     t->cr3 = 0; t->is_user = 0;
     init_fds(t);
     set_name(t, name);
@@ -200,26 +201,26 @@ int task_create_user(const char *name, const uint8_t *img, uint32_t size, int cw
     if (id < 0) return -2;
 
     uint8_t *kstack = kmalloc(STACK_SIZE);
-    uint32_t dir = paging_new_space();
+    uintptr_t dir = paging_new_space();
     int ok = kstack && dir;
-    uint32_t pages = (size + FRAME_SIZE - 1) / FRAME_SIZE + 1;   /* +1 сторінка про запас (.bss) */
-    for (uint32_t i = 0; ok && i < pages; i++) {
-        uint32_t fr = pmm_alloc();
+    uintptr_t pages = (size + FRAME_SIZE - 1) / FRAME_SIZE + 1;   /* +1 сторінка про запас (.bss) */
+    for (uintptr_t i = 0; ok && i < pages; i++) {
+        uintptr_t fr = pmm_alloc();
         if (!fr) { ok = 0; break; }
         uint8_t *pg = (uint8_t *)fr;
         for (uint32_t j = 0; j < FRAME_SIZE; j++) {
-            uint32_t k = i * FRAME_SIZE + j;
+            uintptr_t k = i * FRAME_SIZE + j;
             pg[j] = k < size ? img[k] : 0;
         }
         if (paging_map_in(dir, USER_BASE + i * FRAME_SIZE, fr, PAGE_WRITE | PAGE_USER) != 0) {
             pmm_free(fr); ok = 0;
         }
     }
-    for (uint32_t i = 1; ok && i <= USER_STACK_PAGES; i++) {
-        uint32_t fr = pmm_alloc();
+    for (uintptr_t i = 1; ok && i <= USER_STACK_PAGES; i++) {
+        uintptr_t fr = pmm_alloc();
         if (!fr) { ok = 0; break; }
-        uint32_t *pg = (uint32_t *)fr;
-        for (int j = 0; j < 1024; j++) pg[j] = 0;
+        uint8_t *pg = (uint8_t *)fr;
+        for (uint32_t j = 0; j < FRAME_SIZE; j++) pg[j] = 0;
         if (i == 1 && args) {                         /* аргументи програми - на вершині стека */
             char *dst = (char *)pg + FRAME_SIZE - 256;
             for (int k = 0; k < 255 && args[k]; k++) dst[k] = args[k];
@@ -235,21 +236,20 @@ int task_create_user(const char *name, const uint8_t *img, uint32_t size, int cw
         return -2;
     }
 
-    /* Початковий кадр: те, що CPU поклав би при перериванні з ring 3. iret "поверне" нас у програму. */
-    struct uregs *u = (struct uregs *)(kstack + STACK_SIZE - sizeof(struct uregs));
-    uint32_t *w = (uint32_t *)u;
-    for (unsigned i = 0; i < sizeof(*u) / 4; i++) w[i] = 0;
-    u->r.ds = u->r.es = u->r.fs = u->r.gs = 0x23;     /* сегменти даних користувача */
-    u->r.cs = 0x1B;                                   /* код користувача, RPL=3 */
-    u->r.eip = USER_BASE;
-    u->r.eflags = 0x202;                              /* IF=1, IOPL=0 */
-    u->useresp = USER_ARGS;                           /* стек росте вниз від рядка аргументів */
-    u->ss = 0x23;
+    /* Початковий кадр: те, що CPU поклав би при перериванні з ring 3. iretq "поверне" нас у програму. */
+    struct regs *r = (struct regs *)(kstack + STACK_SIZE) - 1;
+    uint64_t *w = (uint64_t *)r;
+    for (unsigned i = 0; i < sizeof(*r) / 8; i++) w[i] = 0;
+    r->cs = 0x1B;                                     /* код користувача, RPL=3 */
+    r->rip = USER_BASE;
+    r->rflags = 0x202;                                /* IF=1, IOPL=0 */
+    r->rsp = USER_ARGS - 8;                           /* стек росте вниз від рядка аргументів; RSP % 16 == 8, як після call */
+    r->ss = 0x23;                                     /* дані користувача */
 
     f = irq_save();
     struct task *t = &tasks[id];
-    t->stack = kstack; t->esp = (uint32_t)u; t->wake = 0; t->wake_pending = 0; t->runtime = 0;
-    t->kstack_top = (uint32_t)(kstack + STACK_SIZE);
+    t->stack = kstack; t->rsp = (uintptr_t)r; t->wake = 0; t->wake_pending = 0; t->runtime = 0;
+    t->kstack_top = (uintptr_t)(kstack + STACK_SIZE);
     t->cr3 = dir; t->is_user = 1;
     init_fds(t);
     t->cwd = cwd;
@@ -263,8 +263,8 @@ int task_create_user(const char *name, const uint8_t *img, uint32_t size, int cw
 /* Через системний виклик sleep: він одразу віддає процесор іншим, а не чекає кінця кванта.
  * Шелл (задача 0) спати не можна - він завжди має бути готовий. */
 void task_sleep(uint32_t ticks) {
-    uint32_t n = 3;
-    __asm__ volatile("int $0x80" : "+a"(n) : "b"(ticks) : "memory");
+    uint64_t n = 3;
+    __asm__ volatile("int $0x80" : "+a"(n) : "D"((uint64_t)ticks) : "memory");
 }
 
 int task_kill(int id) {

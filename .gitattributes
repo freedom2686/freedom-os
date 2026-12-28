@@ -1,0 +1,3 @@
+# У дереві завжди LF: Makefile і .s з CRLF не збираються у Linux/WSL
+* text=auto eol=lf
+*.png binary

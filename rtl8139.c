@@ -34,7 +34,7 @@ static int r_send(const uint8_t *f, uint32_t len) {
     if (!(r32(TSD + tx_i * 4) & (1u << 13))) return -1;          /* карта ще передає цей буфер */
     memcpy(txb + tx_i * TXSZ, f, len);
     if (len < 60) { memset(txb + tx_i * TXSZ + len, 0, 60 - len); len = 60; }
-    w32(TSAD + tx_i * 4, (uint32_t)txb + tx_i * TXSZ);
+    w32(TSAD + tx_i * 4, dma(txb) + tx_i * TXSZ);
     w32(TSD + tx_i * 4, len);
     tx_i = (tx_i + 1) % 4;
     return 0;
@@ -54,7 +54,7 @@ static int r_poll(void (*rx)(const uint8_t *, uint32_t)) {
         if (!(st & 1) || len < 8 || len > ETH_MAXFRAME + 4) {    /* збій кільця: перезапустити приймач */
             w8(CMD, 0x04);
             rx_off = 0;
-            w32(RBSTART, (uint32_t)rxb);
+            w32(RBSTART, dma(rxb));
             rx_start();
             break;
         }
@@ -84,7 +84,7 @@ int rtl8139_probe(const struct pci_dev *d, struct nic *out) {
     rxb = kmalloc(RXSZ + 16 + TXSZ); txb = kmalloc(4 * TXSZ);
     if (!rxb || !txb) { kfree(rxb); kfree(txb); return 0; }
     rx_off = tx_i = 0;
-    w32(RBSTART, (uint32_t)rxb);
+    w32(RBSTART, dma(rxb));
     w16(IMR, 0);                                       /* без переривань: опитуємо */
     rx_start();
     out->model = "Realtek RTL8139";

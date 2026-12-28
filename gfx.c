@@ -41,7 +41,7 @@ static int find_vga(uint32_t *bar0) {            /* QEMU std VGA (1234:1111) і 
 static void vbe_w(uint16_t idx, uint16_t val) { outw(0x1CE, idx); outw(0x1CF, val); }
 
 int gfx_init(const struct fbinfo *mb) {
-    uint32_t addr, pitch; int w, h;
+    uintptr_t addr; uint32_t pitch; int w, h;
     if (!paging_cr3()) return GFX_ENOPAGING;
     if (mb) {
         if (mb->bpp != 32 || mb->type != 1) return GFX_EFORMAT;
@@ -60,7 +60,7 @@ int gfx_init(const struct fbinfo *mb) {
         addr = bar; pitch = (uint32_t)w * 4;
         bochs_mode = 1; can_exit_mode = 1;
     }
-    for (uint32_t a = addr & ~0xFFFu; a < addr + pitch * (uint32_t)h; a += FRAME_SIZE)
+    for (uintptr_t a = addr & ~(FRAME_SIZE - 1); a < addr + pitch * (uint32_t)h; a += FRAME_SIZE)
         paging_map(a, a, PAGE_WRITE);            /* кадровий буфер лежить поза RAM - відображаємо його */
     bb = kmalloc((uint32_t)w * (uint32_t)h * 4);
     if (!bb) { if (bochs_mode) vbe_w(4, 0); return GFX_ENOMEM; }

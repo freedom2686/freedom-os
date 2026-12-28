@@ -67,77 +67,95 @@ ISR_NOERR 46
 ISR_NOERR 47
 ISR_NOERR 128
 
+# Порядок регістрів - як у struct regs (sched.h). CPU вирівнює стек на 16 перед своїм кадром, а кадр разом
+# із нашими регістрами - 22 * 8 = 176 байт, тож перед call стек вирівняний, як вимагає ABI.
+# Сегментні регістри не зберігаємо: у long mode ds/es ні на що не впливають, а fs/gs не використовуються.
 isr_common:
-    pusha
-    push %ds             # зберігаємо сегментні регістри: задачі ring 3 мають свої (0x23)
-    push %es
-    push %fs
-    push %gs
-    mov $0x10, %ax       # у ядрі завжди сегменти даних ядра
-    mov %ax, %ds
-    mov %ax, %es
-    mov %ax, %fs
-    mov %ax, %gs
+    push %rax
+    push %rbx
+    push %rcx
+    push %rdx
+    push %rsi
+    push %rdi
+    push %rbp
+    push %r8
+    push %r9
+    push %r10
+    push %r11
+    push %r12
+    push %r13
+    push %r14
+    push %r15
     cld
-    push %esp            # вказівник на struct regs
+    mov %rsp, %rdi       # вказівник на struct regs
     call interrupt_handler
-    mov %eax, %esp       # обробник повертає стек, з якого продовжити (перемикання задач)
-    pop %gs
-    pop %fs
-    pop %es
-    pop %ds
-    popa
-    add $8, %esp         # зняти номер і код помилки
-    iret
+    mov %rax, %rsp       # обробник повертає стек, з якого продовжити (перемикання задач)
+    pop %r15
+    pop %r14
+    pop %r13
+    pop %r12
+    pop %r11
+    pop %r10
+    pop %r9
+    pop %r8
+    pop %rbp
+    pop %rdi
+    pop %rsi
+    pop %rdx
+    pop %rcx
+    pop %rbx
+    pop %rax
+    add $16, %rsp        # зняти номер і код помилки
+    iretq
 
 .section .rodata
 .global isr_table
 isr_table:
-    .long isr0
-    .long isr1
-    .long isr2
-    .long isr3
-    .long isr4
-    .long isr5
-    .long isr6
-    .long isr7
-    .long isr8
-    .long isr9
-    .long isr10
-    .long isr11
-    .long isr12
-    .long isr13
-    .long isr14
-    .long isr15
-    .long isr16
-    .long isr17
-    .long isr18
-    .long isr19
-    .long isr20
-    .long isr21
-    .long isr22
-    .long isr23
-    .long isr24
-    .long isr25
-    .long isr26
-    .long isr27
-    .long isr28
-    .long isr29
-    .long isr30
-    .long isr31
-    .long isr32
-    .long isr33
-    .long isr34
-    .long isr35
-    .long isr36
-    .long isr37
-    .long isr38
-    .long isr39
-    .long isr40
-    .long isr41
-    .long isr42
-    .long isr43
-    .long isr44
-    .long isr45
-    .long isr46
-    .long isr47
+    .quad isr0
+    .quad isr1
+    .quad isr2
+    .quad isr3
+    .quad isr4
+    .quad isr5
+    .quad isr6
+    .quad isr7
+    .quad isr8
+    .quad isr9
+    .quad isr10
+    .quad isr11
+    .quad isr12
+    .quad isr13
+    .quad isr14
+    .quad isr15
+    .quad isr16
+    .quad isr17
+    .quad isr18
+    .quad isr19
+    .quad isr20
+    .quad isr21
+    .quad isr22
+    .quad isr23
+    .quad isr24
+    .quad isr25
+    .quad isr26
+    .quad isr27
+    .quad isr28
+    .quad isr29
+    .quad isr30
+    .quad isr31
+    .quad isr32
+    .quad isr33
+    .quad isr34
+    .quad isr35
+    .quad isr36
+    .quad isr37
+    .quad isr38
+    .quad isr39
+    .quad isr40
+    .quad isr41
+    .quad isr42
+    .quad isr43
+    .quad isr44
+    .quad isr45
+    .quad isr46
+    .quad isr47

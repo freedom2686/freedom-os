@@ -1,6 +1,6 @@
 # Freedom OS
 
-A small x86 (32-bit) teaching kernel written from scratch in C and assembly.
+A small x86-64 (64-bit) teaching kernel written from scratch in C and assembly.
 Boots via Multiboot (GRUB or QEMU `-kernel`), brings up IRQs, paging, a
 preemptive task scheduler, a RAM file system with optional disk persistence,
 ring 3 (user-mode) processes with a small syscall ABI, a graphical desktop,
@@ -8,9 +8,9 @@ a TCP/IP network stack and a simple web browser.
 
 ## Features
 
-- Multiboot-compliant boot (`boot.s`) — runs under GRUB or `qemu -kernel`
+- Multiboot-compliant boot (`boot.s`) — runs under GRUB or `qemu -kernel`, switches the CPU from 32-bit protected mode to long mode
 - Interrupts: PIC remap, IRQ0 timer, IRQ1 keyboard (`isr.s`, `kernel.c`)
-- Memory: physical page allocator (`pmm.c`), heap allocator (`heap.c`), paging (`paging.c`)
+- Memory: physical page allocator (`pmm.c`), heap allocator (`heap.c`), 4-level paging (`paging.c`)
 - Preemptive scheduler with kernel tasks and user (ring 3) processes (`sched.c`)
 - In-RAM file system with directories, files, copy/remove (`fs.c`, `fs.h`)
 - ATA/IDE disk driver (`ata.c`) with a simple on-disk persistence format (`persist.c`) — the file system can be saved to and loaded from a real/virtual disk
@@ -26,9 +26,11 @@ a TCP/IP network stack and a simple web browser.
 
 Build and run on Linux (or WSL) with:
 
-- `gcc` and `as`/`ld`/`objcopy` with 32-bit support (`gcc-multilib` / `libc6-dev-i386` on Debian/Ubuntu)
-- `qemu-system-i386` to run the kernel
-- `grub-mkrescue` + `xorriso` (only needed for the `iso`/`run-iso` targets)
+- `gcc`, `make` and `as`/`ld`/`objcopy` for x86-64 (`build-essential` on Debian/Ubuntu)
+- `qemu-system-x86_64` to run the kernel (`qemu-system-x86`)
+- `grub-mkrescue` + `xorriso` (only needed for the `iso`/`run-iso` targets; `grub-pc-bin`, `grub-common`, `xorriso`)
+
+The computer needs a 64-bit CPU and BIOS (or CSM) boot; on a 32-bit CPU the kernel prints a message and stops.
 
 ## Building and running
 
@@ -88,7 +90,7 @@ and take the rest of the line as their argument.
 | `list` | list currently allocated `alloc` slots |
 | `memtest` | self-test of the heap and page allocator |
 | `vmtest` | self-test of virtual memory / paging |
-| `peek <hex>` | read a 32-bit value at a memory address (e.g. `peek 0` to trigger a page fault) |
+| `peek <hex>` | read a 32-bit value at a (64-bit) memory address (e.g. `peek 0` to trigger a page fault) |
 
 ### File system (RAM, optionally persisted to disk)
 
@@ -226,12 +228,12 @@ shell. Add `&` to run in the background; `Ctrl+C` stops a foreground one.
 | `evil`, `priv`, `badptr` | deliberately misbehaving programs (illegal instruction, privileged instruction, bad pointer) used to demonstrate that the kernel isolates and survives ring 3 faults |
 
 Sources are in `user/*.c`; each is linked separately against `user/user.ld`
-and loaded as a flat binary at a fixed user-mode address.
+and loaded as a flat binary at a fixed user-mode address (`0x8000000000`).
 
 ## Syscall ABI (`user/ulib.h`)
 
 User programs talk to the kernel through `int 0x80` (syscall number in
-`EAX`, up to three arguments in `EBX`/`ECX`/`EDX`, return value in `EAX`):
+`RAX`, up to three arguments in `RDI`/`RSI`/`RDX`, return value in `RAX`):
 
 | # | Name | Signature |
 |---|---|---|
@@ -247,6 +249,21 @@ User programs talk to the kernel through `int 0x80` (syscall number in
 | 10 | `SYS_FWRITE` | `fwrite(fd, buf, n)` |
 | 11 | `SYS_CLOSE` | `close(fd)` |
 | 12 | `SYS_LIST` | `list(dir, index, struct udirent *)` — directory enumeration |
+
+## Memory map
+
+Addresses are virtual; the kernel maps RAM one to one, so there they equal physical addresses.
+
+| Address | Contents |
+|---|---|
+| `0` | not mapped (catches null pointers) |
+| `0x100000` (1 MB) | kernel, then the page bitmap and the kernel heap (up to 16 MB) |
+| up to 3 GB | the rest of RAM (memory above 3 GB is not used) |
+| 3–4 GB | device memory: framebuffer, network card |
+| `0x8000000000` (512 GB) | user program: code and data, 16 KB stack at the top of a 4 MB window |
+
+Everything below 512 GB is ring 0 only and shared by all address spaces; each process has its own entry in the
+top-level page table (PML4) for its window.
 
 ## Project layout
 

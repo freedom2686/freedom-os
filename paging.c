@@ -1,113 +1,126 @@
-/* Дворівнева сторінкова адресація x86: каталог (1024) -> таблиці (1024) -> сторінки 4 КБ.
+/* Чотирирівнева сторінкова адресація x86-64: PML4 -> PDPT -> PD -> PT (по 512 записів), сторінки 4 КБ.
  * Ядро: вся RAM відображена "один до одного" (virt == phys), крім сторінки 0, і лише для ring 0.
- * Процеси: кожен має власний каталог. Записи ядра копіюються в нього (таблиці спільні, але
- * без прапора USER, тож ring 3 до них не дістанеться), а вікно 0x40000000-0x40400000
+ * Усе це разом із MMIO лежить у першому записі PML4 (0 - 512 ГБ).
+ * Процеси: кожен має власну PML4. Записи ядра копіюються в неї (нижчі таблиці спільні, але
+ * без прапора USER, тож ring 3 до них не дістанеться), а другий запис PML4 (з USER_BASE, 512 ГБ)
  * належить лише процесу і має прапор USER. */
 #include "mem.h"
 
-#define USER_PDE 256u                 /* 0x40000000 >> 22 */
+#define ENTRIES   512
+#define USER_SLOT 1                   /* USER_BASE >> 39 */
+#define ADDR_MASK 0x000FFFFFFFFFF000ull
 
-static uint32_t *pd;
+typedef uint64_t pte_t;
+
+static pte_t *pml4;
 static int enabled;
-static uint32_t kern_pdes;
 
-static void zero_page(uint32_t *p) { for (int i = 0; i < 1024; i++) p[i] = 0; }
-static void flush(uint32_t virt) {
+static void zero_page(pte_t *p) { for (int i = 0; i < ENTRIES; i++) p[i] = 0; }
+static void flush(uintptr_t virt) {
     if (enabled) __asm__ volatile("invlpg (%0)" : : "r"(virt) : "memory");
 }
+static pte_t *table_of(pte_t e) { return (pte_t *)(uintptr_t)(e & ADDR_MASK); }
+static unsigned index_of(uintptr_t virt, int level) { return (unsigned)(virt >> (12 + 9 * level)) & (ENTRIES - 1); }
 
-static int map_in(uint32_t *dir, uint32_t virt, uint32_t phys, uint32_t flags) {
-    uint32_t di = virt >> 22, ti = (virt >> 12) & 0x3FF;
-    if (!(dir[di] & PAGE_PRESENT)) {                   /* потрібна нова таблиця сторінок */
-        uint32_t t = pmm_alloc();
-        if (!t) return -1;
-        zero_page((uint32_t *)t);
-        dir[di] = t | PAGE_PRESENT | PAGE_WRITE | (flags & PAGE_USER);
-    } else if (flags & PAGE_USER) {
-        dir[di] |= PAGE_USER;
+/* Запис найнижчої таблиці для virt або 0, якщо якоїсь із таблиць немає.
+ * need - прапори, які мусить мати кожен проміжний запис. */
+static pte_t *walk(pte_t *root, uintptr_t virt, pte_t need) {
+    pte_t *t = root;
+    need |= PAGE_PRESENT;
+    for (int level = 3; level > 0; level--) {
+        pte_t e = t[index_of(virt, level)];
+        if ((e & need) != need) return 0;
+        t = table_of(e);
     }
-    uint32_t *pt = (uint32_t *)(dir[di] & ~0xFFFu);
-    pt[ti] = (phys & ~0xFFFu) | (flags & 7u) | PAGE_PRESENT;
+    return &t[index_of(virt, 0)];
+}
+
+static int map_in(pte_t *root, uintptr_t virt, uintptr_t phys, uint32_t flags) {
+    pte_t *t = root;
+    for (int level = 3; level > 0; level--) {
+        pte_t *e = &t[index_of(virt, level)];
+        if (!(*e & PAGE_PRESENT)) {                    /* потрібна нова таблиця */
+            uintptr_t n = pmm_alloc();
+            if (!n) return -1;
+            zero_page((pte_t *)n);
+            *e = n | PAGE_PRESENT | PAGE_WRITE;
+        }
+        *e |= flags & PAGE_USER;
+        t = table_of(*e);
+    }
+    t[index_of(virt, 0)] = (phys & ADDR_MASK) | (flags & 7u) | PAGE_PRESENT;
     return 0;
 }
 
-int paging_map(uint32_t virt, uint32_t phys, uint32_t flags) {
-    int r = map_in(pd, virt, phys, flags);
+int paging_map(uintptr_t virt, uintptr_t phys, uint32_t flags) {
+    int r = map_in(pml4, virt, phys, flags);
     if (r == 0) flush(virt);
     return r;
 }
 
-void paging_unmap(uint32_t virt) {
-    uint32_t di = virt >> 22, ti = (virt >> 12) & 0x3FF;
-    if (!(pd[di] & PAGE_PRESENT)) return;
-    ((uint32_t *)(pd[di] & ~0xFFFu))[ti] = 0;
+void paging_unmap(uintptr_t virt) {
+    pte_t *e = walk(pml4, virt, 0);
+    if (!e) return;
+    *e = 0;
     flush(virt);
 }
 
-uint32_t paging_translate(uint32_t virt) {
-    uint32_t di = virt >> 22, ti = (virt >> 12) & 0x3FF;
-    if (!(pd[di] & PAGE_PRESENT)) return PAGE_NONE;
-    uint32_t e = ((uint32_t *)(pd[di] & ~0xFFFu))[ti];
-    if (!(e & PAGE_PRESENT)) return PAGE_NONE;
-    return (e & ~0xFFFu) | (virt & 0xFFFu);
+uintptr_t paging_translate(uintptr_t virt) {
+    pte_t *e = walk(pml4, virt, 0);
+    if (!e || !(*e & PAGE_PRESENT)) return PAGE_NONE;
+    return (uintptr_t)(*e & ADDR_MASK) | (virt & (FRAME_SIZE - 1));
 }
 
-uint32_t paging_cr3(void) { return (uint32_t)pd; }
+uintptr_t paging_cr3(void) { return (uintptr_t)pml4; }
 
 /* ---- адресні простори процесів ---- */
-uint32_t paging_new_space(void) {
-    uint32_t *d = (uint32_t *)pmm_alloc();
+uintptr_t paging_new_space(void) {
+    pte_t *d = (pte_t *)pmm_alloc();
     if (!d) return 0;
-    zero_page(d);
-    for (uint32_t i = 0; i < 1024; i++)                      /* ядро (RAM, кадровий буфер...) видно в кожному просторі */
-        if (i != USER_PDE) d[i] = pd[i];
-    return (uint32_t)d;
+    for (int i = 0; i < ENTRIES; i++)                        /* ядро (RAM, кадровий буфер...) видно в кожному просторі */
+        d[i] = i == USER_SLOT ? 0 : pml4[i];
+    return (uintptr_t)d;
 }
 
-int paging_map_in(uint32_t dir, uint32_t virt, uint32_t phys, uint32_t flags) {
-    return map_in((uint32_t *)dir, virt, phys, flags);
+int paging_map_in(uintptr_t dir, uintptr_t virt, uintptr_t phys, uint32_t flags) {
+    return map_in((pte_t *)dir, virt, phys, flags);
 }
 
-void paging_destroy_space(uint32_t dir) {
-    uint32_t *d = (uint32_t *)dir;
-    if (d[USER_PDE] & PAGE_PRESENT) {
-        uint32_t *t = (uint32_t *)(d[USER_PDE] & ~0xFFFu);
-        for (int i = 0; i < 1024; i++)
-            if (t[i] & PAGE_PRESENT) pmm_free(t[i] & ~0xFFFu);
-        pmm_free((uint32_t)t);
-    }
+/* звільнити все, на що вказує запис: сторінку (level 0) або таблицю разом із вмістом */
+static void free_entry(pte_t e, int level) {
+    if (!(e & PAGE_PRESENT)) return;
+    if (level > 0)
+        for (int i = 0; i < ENTRIES; i++) free_entry(table_of(e)[i], level - 1);
+    pmm_free((uintptr_t)(e & ADDR_MASK));
+}
+
+void paging_destroy_space(uintptr_t dir) {
+    free_entry(((pte_t *)dir)[USER_SLOT], 3);
     pmm_free(dir);
 }
 
-void paging_switch(uint32_t dir) {
+void paging_switch(uintptr_t dir) {
     __asm__ volatile("mov %0, %%cr3" : : "r"(dir) : "memory");
 }
 
-int paging_check_user(uint32_t dir, uint32_t virt, uint32_t len) {
+int paging_check_user(uintptr_t dir, uintptr_t virt, uintptr_t len) {
     if (len == 0) return 1;
-    uint32_t *d = (uint32_t *)dir;
-    uint32_t end = virt + len - 1;
+    uintptr_t end = virt + len - 1;
     if (end < virt) return 0;
-    for (uint32_t a = virt & ~0xFFFu;; a += FRAME_SIZE) {
-        uint32_t de = d[a >> 22];
-        if ((de & (PAGE_PRESENT | PAGE_USER)) != (PAGE_PRESENT | PAGE_USER)) return 0;
-        uint32_t e = ((uint32_t *)(de & ~0xFFFu))[(a >> 12) & 0x3FF];
-        if ((e & (PAGE_PRESENT | PAGE_USER)) != (PAGE_PRESENT | PAGE_USER)) return 0;
+    for (uintptr_t a = virt & ~(FRAME_SIZE - 1);; a += FRAME_SIZE) {
+        pte_t *e = walk((pte_t *)dir, a, PAGE_USER);
+        if (!e || (*e & (PAGE_PRESENT | PAGE_USER)) != (PAGE_PRESENT | PAGE_USER)) return 0;
         if (a + FRAME_SIZE > end || a + FRAME_SIZE < a) break;
     }
     return 1;
 }
 
-void paging_init(uint32_t ram_top) {
-    pd = (uint32_t *)pmm_alloc();
-    zero_page(pd);
-    kern_pdes = (ram_top + 0x3FFFFFu) >> 22;
-    for (uint32_t a = FRAME_SIZE; a < ram_top; a += FRAME_SIZE)
+/* Сторінки вже ввімкнув boot.s (тимчасові таблиці на 4 ГБ); тут переходимо на власні. */
+void paging_init(uintptr_t ram_top) {
+    pml4 = (pte_t *)pmm_alloc();
+    zero_page(pml4);
+    for (uintptr_t a = FRAME_SIZE; a < ram_top; a += FRAME_SIZE)
         paging_map(a, a, PAGE_WRITE);
-    uint32_t cr0;
-    __asm__ volatile("mov %0, %%cr3" : : "r"((uint32_t)pd));
-    __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
-    cr0 |= 0x80010000u;                                /* PG + WP */
-    __asm__ volatile("mov %0, %%cr0" : : "r"(cr0));
+    paging_switch((uintptr_t)pml4);
     enabled = 1;
 }

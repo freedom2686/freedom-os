@@ -83,11 +83,11 @@ int e1000_probe(const struct pci_dev *d, struct nic *out) {
     if (d->id != 0x100E && d->id != 0x100F && d->id != 0x1004 && d->id != 0x10D3) return 0;
     int io;
     uint32_t bar = pci_bar(d, 0, &io);
-    if (!bar || io || (bar >> 22) == 0x100) return 0;  /* 0x40000000 - вікно процесів користувача */
+    if (!bar || io) return 0;
     pci_enable(d);
-    for (uint32_t a = bar; a < bar + MMIO_SIZE; a += FRAME_SIZE)
+    for (uintptr_t a = bar; a < (uintptr_t)bar + MMIO_SIZE; a += FRAME_SIZE)
         if (paging_map(a, a, PAGE_WRITE)) return 0;
-    regs = (volatile uint8_t *)bar;
+    regs = (volatile uint8_t *)(uintptr_t)bar;
 
     wr(IMC, 0xFFFFFFFFu);
     wr(RCTL, 0); wr(TCTL, 0);
@@ -114,11 +114,11 @@ int e1000_probe(const struct pci_dev *d, struct nic *out) {
     }
     memset((void *)rxd, 0, NRX * sizeof(struct rx_desc));
     memset((void *)txd, 0, NTX * sizeof(struct tx_desc));
-    for (uint32_t i = 0; i < NRX; i++) rxd[i].addr = (uint32_t)rxb + i * BUFSZ;      /* virt == phys */
-    for (uint32_t i = 0; i < NTX; i++) { txd[i].addr = (uint32_t)txb + i * BUFSZ; txd[i].status = 1; }
+    for (uint32_t i = 0; i < NRX; i++) rxd[i].addr = dma(rxb) + i * BUFSZ;
+    for (uint32_t i = 0; i < NTX; i++) { txd[i].addr = dma(txb) + i * BUFSZ; txd[i].status = 1; }
     rx_i = tx_i = 0;
-    wr(RDBAL, (uint32_t)rxd); wr(RDBAH, 0); wr(RDLEN, NRX * sizeof(struct rx_desc));
-    wr(TDBAL, (uint32_t)txd); wr(TDBAH, 0); wr(TDLEN, NTX * sizeof(struct tx_desc));
+    wr(RDBAL, dma(rxd)); wr(RDBAH, 0); wr(RDLEN, NRX * sizeof(struct rx_desc));
+    wr(TDBAL, dma(txd)); wr(TDBAH, 0); wr(TDLEN, NTX * sizeof(struct tx_desc));
     wr(TDH, 0); wr(TDT, 0);
     wr(TIPG, 0x0060200A);
     wr(TCTL, (1u << 1) | (1u << 3) | (0x0Fu << 4) | (0x40u << 12));

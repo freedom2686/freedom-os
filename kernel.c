@@ -133,10 +133,11 @@ static void put_dec(uint32_t v) {
     while (v) { b[--i] = '0' + v % 10; v /= 10; }
     puts(b + i);
 }
-static void put_hex(uint32_t v) {
-    char b[11] = "0x";
-    for (int i = 0; i < 8; i++) b[2 + i] = "0123456789ABCDEF"[(v >> (28 - 4 * i)) & 0xF];
-    b[10] = 0;
+static void put_hex(uint64_t v) {            /* 8 цифр, а якщо число не вміщається - 16 */
+    char b[19] = "0x";
+    int n = v >> 32 ? 16 : 8;
+    for (int i = 0; i < n; i++) b[2 + i] = "0123456789ABCDEF"[(v >> (4 * (n - 1 - i))) & 0xF];
+    b[2 + n] = 0;
     puts(b);
 }
 static void clear(void) {
@@ -151,17 +152,19 @@ struct gdt_entry {
     uint16_t limit_low, base_low;
     uint8_t base_mid, access, gran, base_high;
 } __attribute__((packed));
-struct dt_ptr { uint16_t limit; uint32_t base; } __attribute__((packed));
+struct dt_ptr { uint16_t limit; uint64_t base; } __attribute__((packed));
 
-struct tss_entry {                          /* TSS: нам потрібні лише ss0/esp0 (стек ядра для ring 3) */
-    uint32_t prev, esp0, ss0, esp1, ss1, esp2, ss2, cr3, eip, eflags;
-    uint32_t eax, ecx, edx, ebx, esp, ebp, esi, edi, es, cs, ss, ds, fs, gs, ldt;
-    uint16_t trap, iomap;
+struct tss_entry {                          /* TSS: rsp0 (стек ядра для ring 3) та ist1 (окремий стек подвійної помилки) */
+    uint32_t reserved0;
+    uint64_t rsp0, rsp1, rsp2, reserved1;
+    uint64_t ist1, ist[6], reserved2;
+    uint16_t reserved3, iomap;
 } __attribute__((packed));
 static struct tss_entry tss;
-void tss_set_esp0(uint32_t esp0) { tss.esp0 = esp0; }
+void tss_set_rsp0(uintptr_t rsp0) { tss.rsp0 = rsp0; }
 
-static struct gdt_entry gdt[6];
+static struct gdt_entry gdt[7];                /* дескриптор TSS у long mode займає два записи */
+static uint8_t df_stack[8192] __attribute__((aligned(16)));
 
 static void gdt_set(int i, uint32_t base, uint32_t limit, uint8_t access, uint8_t gran) {
     gdt[i].base_low = base & 0xFFFF;
@@ -172,52 +175,57 @@ static void gdt_set(int i, uint32_t base, uint32_t limit, uint8_t access, uint8_
     gdt[i].access = access;
 }
 static void gdt_init(void) {
+    uint64_t t = (uintptr_t)&tss;
     gdt_set(0, 0, 0, 0, 0);
-    gdt_set(1, 0, 0xFFFFFFFF, 0x9A, 0xCF);   /* код, ring 0 */
+    gdt_set(1, 0, 0xFFFFFFFF, 0x9A, 0xAF);   /* код, ring 0 (0xA0: 64-бітний сегмент) */
     gdt_set(2, 0, 0xFFFFFFFF, 0x92, 0xCF);   /* дані, ring 0 */
-    gdt_set(3, 0, 0xFFFFFFFF, 0xFA, 0xCF);   /* код, ring 3 (селектор 0x1B) */
+    gdt_set(3, 0, 0xFFFFFFFF, 0xFA, 0xAF);   /* код, ring 3 (селектор 0x1B) */
     gdt_set(4, 0, 0xFFFFFFFF, 0xF2, 0xCF);   /* дані, ring 3 (селектор 0x23) */
-    tss.ss0 = 0x10;
+    tss.ist1 = (uintptr_t)(df_stack + sizeof(df_stack));
     tss.iomap = sizeof(tss);                 /* без I/O-бітмапа: порти для ring 3 закриті */
-    gdt_set(5, (uint32_t)&tss, sizeof(tss) - 1, 0x89, 0x00);   /* TSS */
-    struct dt_ptr p = { sizeof(gdt) - 1, (uint32_t)gdt };
+    gdt_set(5, (uint32_t)t, sizeof(tss) - 1, 0x89, 0x00);   /* TSS */
+    gdt[6].limit_low = (uint16_t)(t >> 32);                 /* друга половина: біти 32..63 адреси */
+    gdt[6].base_low = (uint16_t)(t >> 48);
+    struct dt_ptr p = { sizeof(gdt) - 1, (uintptr_t)gdt };
     __asm__ volatile(
         "lgdt %0\n"
-        "mov $0x10, %%ax\n"
-        "mov %%ax, %%ds\n mov %%ax, %%es\n mov %%ax, %%fs\n"
-        "mov %%ax, %%gs\n mov %%ax, %%ss\n"
-        "ljmp $0x08, $1f\n"
-        "1:\n" : : "m"(p) : "ax", "memory");
+        "pushq $0x08\n"                      /* CS у long mode змінює лише далекий перехід */
+        "lea 1f(%%rip), %%rax\n"
+        "pushq %%rax\n"
+        "lretq\n"
+        "1:\n"
+        "mov $0x10, %%eax\n"
+        "mov %%eax, %%ds\n mov %%eax, %%es\n mov %%eax, %%fs\n"
+        "mov %%eax, %%gs\n mov %%eax, %%ss\n" : : "m"(p) : "rax", "memory");
     __asm__ volatile("ltr %%ax" : : "a"((uint16_t)0x28));      /* завантажити TSS */
 }
 
 /* ---------- IDT + PIC ---------- */
 struct idt_entry {
     uint16_t off_lo, sel;
-    uint8_t zero, flags;
-    uint16_t off_hi;
+    uint8_t ist, flags;
+    uint16_t off_mid;
+    uint32_t off_hi, zero;
 } __attribute__((packed));
 
 static struct idt_entry idt[256];
-extern uint32_t isr_table[48];
+extern uint64_t isr_table[48];
 extern void isr128(void);
 
+static void idt_set(int i, uint64_t h, uint8_t flags, uint8_t ist) {
+    idt[i].off_lo = h & 0xFFFF;
+    idt[i].sel = 0x08;
+    idt[i].ist = ist;
+    idt[i].flags = flags;
+    idt[i].off_mid = (h >> 16) & 0xFFFF;
+    idt[i].off_hi = (uint32_t)(h >> 32);
+    idt[i].zero = 0;
+}
 static void idt_init(void) {
-    for (int i = 0; i < 48; i++) {
-        uint32_t h = isr_table[i];
-        idt[i].off_lo = h & 0xFFFF;
-        idt[i].sel = 0x08;
-        idt[i].zero = 0;
-        idt[i].flags = 0x8E;               /* присутній, ring 0, interrupt gate */
-        idt[i].off_hi = h >> 16;
-    }
-    uint32_t sh = (uint32_t)isr128;
-    idt[128].off_lo = sh & 0xFFFF;
-    idt[128].sel = 0x08;
-    idt[128].zero = 0;
-    idt[128].flags = 0xEE;                 /* DPL=3: int 0x80 можна викликати з ring 3 */
-    idt[128].off_hi = sh >> 16;
-    struct dt_ptr p = { sizeof(idt) - 1, (uint32_t)idt };
+    for (int i = 0; i < 48; i++)
+        idt_set(i, isr_table[i], 0x8E, i == 8);        /* присутній, ring 0, interrupt gate; подвійна помилка - на стеку ist1 */
+    idt_set(128, (uintptr_t)isr128, 0xEE, 0);          /* DPL=3: int 0x80 можна викликати з ring 3 */
+    struct dt_ptr p = { sizeof(idt) - 1, (uintptr_t)idt };
     __asm__ volatile("lidt %0" : : "m"(p));
 }
 
@@ -411,13 +419,13 @@ static const char *exc_names[20] = {
     "Reserved", "FPU error", "Alignment check", "Machine check", "SIMD error"
 };
 
-static int user_ok(uint32_t p, uint32_t n) {           /* ділянка цілком у вікні користувача і доступна ring 3 */
+static int user_ok(uint64_t p, uint64_t n) {           /* ділянка цілком у вікні користувача і доступна ring 3 */
     return p >= USER_BASE && p + n <= USER_END && p + n >= p && paging_check_user(sched_cur_cr3(), p, n);
 }
-static int user_str(uint32_t p, char *out, int max) {  /* безпечно скопіювати рядок із пам'яті користувача */
+static int user_str(uint64_t p, char *out, int max) {  /* безпечно скопіювати рядок із пам'яті користувача */
     for (int i = 0; i < max - 1; i++) {
-        if (!user_ok(p + (uint32_t)i, 1)) return -1;
-        char c = *(const char *)(p + (uint32_t)i);
+        if (!user_ok(p + (uint64_t)i, 1)) return -1;
+        char c = *(const char *)(p + (uint64_t)i);
         out[i] = c;
         if (!c) return i;
     }
@@ -425,83 +433,82 @@ static int user_str(uint32_t p, char *out, int max) {  /* безпечно ск�
 }
 struct udirent { char name[28]; uint32_t size, type; };
 
-/* Системні виклики (int 0x80): EAX = номер, EBX/ECX = аргументи, результат у EAX */
-static uint32_t syscall_handler(struct regs *r) {
-    uint32_t esp = (uint32_t)r;
-    switch (r->eax) {
+/* Системні виклики (int 0x80): RAX = номер, RDI/RSI/RDX = аргументи, результат у RAX */
+static uintptr_t syscall_handler(struct regs *r) {
+    uintptr_t rsp = (uintptr_t)r;
+    switch (r->rax) {
     case 1: {                                          /* write(buf, len) */
-        uint32_t p = r->ebx, n = r->ecx;
-        if (n > 256 || p < USER_BASE || p + n > USER_END || p + n < p ||
-            !paging_check_user(sched_cur_cr3(), p, n)) { r->eax = (uint32_t)-1; break; }
-        for (uint32_t i = 0; i < n; i++) putc_unlocked(((const char *)p)[i]);
-        r->eax = n;
+        uint64_t p = r->rdi, n = r->rsi;
+        if (n > 256 || !user_ok(p, n)) { r->rax = (uint64_t)-1; break; }
+        for (uint64_t i = 0; i < n; i++) putc_unlocked(((const char *)p)[i]);
+        r->rax = n;
         break;
     }
-    case 2: return sched_exit_current(esp);            /* exit */
-    case 3: r->eax = 0; return sched_sleep_current(esp, r->ebx);   /* sleep(ticks) */
-    case 4: r->eax = (uint32_t)task_current(); break;  /* getpid */
-    case 5: r->eax = 0; return sched_yield_esp(esp);   /* yield */
-    case 6: r->eax = sched_now(); break;               /* ticks */
+    case 2: return sched_exit_current(rsp);            /* exit */
+    case 3: r->rax = 0; return sched_sleep_current(rsp, (uint32_t)r->rdi);   /* sleep(ticks) */
+    case 4: r->rax = (uint64_t)task_current(); break;  /* getpid */
+    case 5: r->rax = 0; return sched_yield_rsp(rsp);   /* yield */
+    case 6: r->rax = sched_now(); break;               /* ticks */
     case 7:                                            /* getc: блокуюче читання клавіші */
         if (kb_head != kb_tail) {
-            r->eax = (uint8_t)kb_buf[kb_tail];
+            r->rax = (uint8_t)kb_buf[kb_tail];
             kb_tail = (kb_tail + 1) % KB_SZ;
             break;
         }
-        r->eax = 0;
-        return sched_wait_key(esp);
+        r->rax = 0;
+        return sched_wait_key(rsp);
     case 8: {                                          /* open(path, mode) -> fd */
         char path[FS_PATH_MAX];
         struct task *t = sched_cur_task();
         int fd = -1;
         for (int i = 0; i < MAX_FDS; i++) if (t->fds[i].node < 0) { fd = i; break; }
-        if (fd < 0 || r->ecx > 2 || user_str(r->ebx, path, sizeof path) < 0) { r->eax = (uint32_t)-1; break; }
+        if (fd < 0 || r->rsi > 2 || user_str(r->rdi, path, sizeof path) < 0) { r->rax = (uint64_t)-1; break; }
         int idx = fs_resolve(t->cwd, path);
-        if (r->ecx != 0 && idx == FS_ENOENT) idx = fs_create(t->cwd, path, FS_FILE);
+        if (r->rsi != 0 && idx == FS_ENOENT) idx = fs_create(t->cwd, path, FS_FILE);
         const struct fs_node *n = idx >= 0 ? fs_get(idx) : 0;
-        if (!n || n->type != FS_FILE) { r->eax = (uint32_t)-1; break; }
-        if (r->ecx != 0 && fs_is_protected(idx)) { r->eax = (uint32_t)-1; break; }   /* /bin лише для читання */
-        if (r->ecx == 1) fs_write(idx, "", 0, 0);      /* режим "запис": очистити файл */
-        t->fds[fd].node = idx; t->fds[fd].pos = 0; t->fds[fd].mode = (int)r->ecx;
-        r->eax = (uint32_t)fd;
+        if (!n || n->type != FS_FILE) { r->rax = (uint64_t)-1; break; }
+        if (r->rsi != 0 && fs_is_protected(idx)) { r->rax = (uint64_t)-1; break; }   /* /bin лише для читання */
+        if (r->rsi == 1) fs_write(idx, "", 0, 0);      /* режим "запис": очистити файл */
+        t->fds[fd].node = idx; t->fds[fd].pos = 0; t->fds[fd].mode = (int)r->rsi;
+        r->rax = (uint64_t)fd;
         break;
     }
     case 9: {                                          /* read(fd, buf, n) -> прочитано байтів */
         struct task *t = sched_cur_task();
-        uint32_t fd = r->ebx, buf = r->ecx, n = r->edx;
+        uint64_t fd = r->rdi, buf = r->rsi, n = r->rdx;
         if (fd >= MAX_FDS || t->fds[fd].node < 0 || t->fds[fd].mode != 0 || n > 4096 || !user_ok(buf, n)) {
-            r->eax = (uint32_t)-1; break;
+            r->rax = (uint64_t)-1; break;
         }
         const struct fs_node *f = fs_get(t->fds[fd].node);
-        if (!f || f->type != FS_FILE) { r->eax = (uint32_t)-1; break; }
-        uint32_t left = f->size > t->fds[fd].pos ? f->size - t->fds[fd].pos : 0;
+        if (!f || f->type != FS_FILE) { r->rax = (uint64_t)-1; break; }
+        uint64_t left = f->size > t->fds[fd].pos ? f->size - t->fds[fd].pos : 0;
         if (n > left) n = left;
-        for (uint32_t i = 0; i < n; i++) ((uint8_t *)buf)[i] = f->data[t->fds[fd].pos + i];
-        t->fds[fd].pos += n;
-        r->eax = n;
+        for (uint64_t i = 0; i < n; i++) ((uint8_t *)buf)[i] = f->data[t->fds[fd].pos + i];
+        t->fds[fd].pos += (uint32_t)n;
+        r->rax = n;
         break;
     }
     case 10: {                                         /* fwrite(fd, buf, n): дописує у файл */
         struct task *t = sched_cur_task();
-        uint32_t fd = r->ebx, buf = r->ecx, n = r->edx;
+        uint64_t fd = r->rdi, buf = r->rsi, n = r->rdx;
         if (fd >= MAX_FDS || t->fds[fd].node < 0 || t->fds[fd].mode == 0 || n > 4096 || !user_ok(buf, n)) {
-            r->eax = (uint32_t)-1; break;
+            r->rax = (uint64_t)-1; break;
         }
-        r->eax = fs_write(t->fds[fd].node, (const void *)buf, n, 1) == 0 ? n : (uint32_t)-1;
+        r->rax = fs_write(t->fds[fd].node, (const void *)buf, (uint32_t)n, 1) == 0 ? n : (uint64_t)-1;
         break;
     }
     case 11: {                                         /* close(fd) */
         struct task *t = sched_cur_task();
-        if (r->ebx >= MAX_FDS || t->fds[r->ebx].node < 0) { r->eax = (uint32_t)-1; break; }
-        t->fds[r->ebx].node = -1;
-        r->eax = 0;
+        if (r->rdi >= MAX_FDS || t->fds[r->rdi].node < 0) { r->rax = (uint64_t)-1; break; }
+        t->fds[r->rdi].node = -1;
+        r->rax = 0;
         break;
     }
     case 12: {                                         /* list(path, index, struct udirent *) */
         char path[FS_PATH_MAX];
         struct task *t = sched_cur_task();
-        r->eax = (uint32_t)-1;
-        if (user_str(r->ebx, path, sizeof path) < 0 || !user_ok(r->edx, sizeof(struct udirent))) break;
+        r->rax = (uint64_t)-1;
+        if (user_str(r->rdi, path, sizeof path) < 0 || !user_ok(r->rdx, sizeof(struct udirent))) break;
         int dir = fs_resolve(t->cwd, path[0] ? path : ".");
         const struct fs_node *d = dir >= 0 ? fs_get(dir) : 0;
         if (!d || d->type != FS_DIR) break;
@@ -509,44 +516,44 @@ static uint32_t syscall_handler(struct regs *r) {
         for (int i = 1; i < FS_MAX_NODES; i++) {
             const struct fs_node *c = fs_get(i);
             if (!c || c->parent != dir) continue;
-            if (k++ == r->ecx) {
-                struct udirent *o = (struct udirent *)r->edx;
+            if (k++ == r->rsi) {
+                struct udirent *o = (struct udirent *)r->rdx;
                 for (int j = 0; j < 28; j++) o->name[j] = c->name[j];
                 o->size = c->size; o->type = c->type;
-                r->eax = 0;
+                r->rax = 0;
                 break;
             }
         }
         break;
     }
-    default: r->eax = (uint32_t)-1;
+    default: r->rax = (uint64_t)-1;
     }
-    return esp;
+    return rsp;
 }
 
-uint32_t interrupt_handler(struct regs *r) {
+uintptr_t interrupt_handler(struct regs *r) {
     if (r->int_no == 128) return syscall_handler(r);
     if (r->int_no < 32 && (r->cs & 3) == 3) {          /* помилка в програмі користувача: вбиваємо лише її */
-        uint32_t cr2 = 0;
+        uint64_t cr2 = 0;
         if (r->int_no == 14) __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
         uint8_t old = color;
         color = 0x0C;
         puts("\n[kernel] process #"); put_dec((uint32_t)task_current());
         puts(" killed: "); puts(r->int_no < 20 ? exc_names[r->int_no] : "exception");
         if (r->int_no == 14) { puts(" at "); put_hex(cr2); }
-        puts(" (eip="); put_hex(r->eip); puts(")\n");
+        puts(" (rip="); put_hex(r->rip); puts(")\n");
         color = old;
-        return sched_exit_current((uint32_t)r);
+        return sched_exit_current((uintptr_t)r);
     }
     if (r->int_no < 32) {
         color = 0x4F;                      /* білий на червоному */
         puts("\n*** KERNEL PANIC: ");
         puts(r->int_no < 20 ? exc_names[r->int_no] : "Unknown exception");
-        puts(" ***\nint="); put_dec(r->int_no);
+        puts(" ***\nint="); put_dec((uint32_t)r->int_no);
         puts(" err="); put_hex(r->err_code);
-        puts(" eip="); put_hex(r->eip);
+        puts(" rip="); put_hex(r->rip);
         if (r->int_no == 14) {
-            uint32_t cr2;
+            uint64_t cr2;
             __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
             puts("\nFault address: "); put_hex(cr2);
             puts(r->err_code & 1 ? " (protection violation, " : " (page not present, ");
@@ -556,14 +563,14 @@ uint32_t interrupt_handler(struct regs *r) {
         if (gui_active) gui_panic_render();            /* без цього екран стільниці просто завмер би */
         for (;;) __asm__ volatile("cli; hlt");
     }
-    uint32_t irq = r->int_no - 32;
+    uint64_t irq = r->int_no - 32;
     if (irq == 1 || irq == 12) i8042_service();
     if (irq >= 8) outb(0xA0, 0x20);        /* EOI */
     outb(0x20, 0x20);
-    uint32_t esp = (uint32_t)r;            /* стек, з якого продовжимо після iret */
-    if (irq == 0) { ticks++; esp = schedule(esp); }   /* тут відбувається перемикання задач */
-    else esp = sched_irq_exit(esp);        /* миша чи клавіатура розбудила стільницю: не чекати тіка */
-    return esp;
+    uintptr_t rsp = (uintptr_t)r;          /* стек, з якого продовжимо після iretq */
+    if (irq == 0) { ticks++; rsp = schedule(rsp); }   /* тут відбувається перемикання задач */
+    else rsp = sched_irq_exit(rsp);        /* миша чи клавіатура розбудила стільницю: не чекати тіка */
+    return rsp;
 }
 
 /* ---------- пам'ять ---------- */
@@ -578,10 +585,11 @@ static struct fbinfo boot_fb;                    /* графічний режи�
 static int boot_fb_ok = 0;
 uint32_t sys_ram_kb = 0;
 #define MB 0x100000u
-static uint32_t ram_top = 0, heap_size = 0;
+static uintptr_t ram_top = 0;
+static uint32_t heap_size = 0;
 static int paging_on = 0;
 
-static uint32_t align_up(uint32_t v) { return (v + FRAME_SIZE - 1) & ~(FRAME_SIZE - 1); }
+static uintptr_t align_up(uintptr_t v) { return (v + FRAME_SIZE - 1) & ~(FRAME_SIZE - 1); }
 
 static void mem_init(uint32_t magic, struct mbinfo *mbi) {
     if (magic != 0x2BADB002 || !(mbi->flags & 1)) {
@@ -589,19 +597,19 @@ static void mem_init(uint32_t magic, struct mbinfo *mbi) {
         return;
     }
     uint32_t up = mbi->mem_upper;
-    if (up > 255 * 1024) up = 255 * 1024;          /* ліміт 256 МБ */
-    ram_top = MB + up * 1024;
-    sys_ram_kb = ram_top / 1024;
-    uint32_t frames = ram_top / FRAME_SIZE;
-    uint8_t *bitmap = (uint8_t *)align_up((uint32_t)kernel_end);
-    uint32_t bm_end = align_up((uint32_t)bitmap + (frames + 7) / 8);
+    if (up > 3071 * 1024) up = 3071 * 1024;        /* ліміт 3 ГБ: вище йдуть MMIO пристроїв, а карти вміють DMA лише до 4 ГБ */
+    ram_top = MB + (uintptr_t)up * 1024;
+    sys_ram_kb = (uint32_t)(ram_top / 1024);
+    uint32_t frames = (uint32_t)(ram_top / FRAME_SIZE);
+    uint8_t *bitmap = (uint8_t *)align_up((uintptr_t)kernel_end);
+    uintptr_t bm_end = align_up((uintptr_t)bitmap + (frames + 7) / 8);
 
     pmm_init(bitmap, frames);
     pmm_free_range(bm_end, ram_top);
-    pmm_reserve_range((uint32_t)mbi, (uint32_t)mbi + FRAME_SIZE);
+    pmm_reserve_range((uintptr_t)mbi, (uintptr_t)mbi + FRAME_SIZE);
 
-    heap_size = (pmm_free_count() * FRAME_SIZE / 2) & ~(FRAME_SIZE - 1);
-    if (heap_size > 16 * MB) heap_size = 16 * MB;
+    uintptr_t half = (pmm_free_count() * FRAME_SIZE / 2) & ~(FRAME_SIZE - 1);
+    heap_size = half > 16 * MB ? 16 * MB : (uint32_t)half;
     pmm_reserve_range(bm_end, bm_end + heap_size);
     heap_init((void *)bm_end, heap_size);
     paging_init(ram_top);
@@ -621,7 +629,7 @@ static uint32_t slot_size[SLOTS];
 static void cmd_mem(void) {
     struct heap_stats h;
     heap_get_stats(&h);
-    puts("RAM top : "); put_dec(ram_top / 1024); puts(" KB\n");
+    puts("RAM top : "); put_dec(sys_ram_kb); puts(" KB\n");
     puts("Paging  : "); puts(paging_on ? "ON, CR3=" : "OFF");
     if (paging_on) put_hex(paging_cr3());
     putc('\n');
@@ -641,7 +649,7 @@ static void cmd_alloc(const char *arg) {
         void *p = kmalloc(n);
         if (!p) { puts("Out of memory\n"); return; }
         slot_ptr[i] = p; slot_size[i] = n;
-        puts("#"); put_dec(i); puts(": "); put_dec(n); puts(" B at "); put_hex((uint32_t)p); putc('\n');
+        puts("#"); put_dec(i); puts(": "); put_dec(n); puts(" B at "); put_hex((uintptr_t)p); putc('\n');
         return;
     }
     puts("All 16 slots are used (free some)\n");
@@ -658,13 +666,13 @@ static void cmd_list(void) {
     int any = 0;
     for (int i = 0; i < SLOTS; i++) if (slot_ptr[i]) {
         any = 1;
-        puts("#"); put_dec(i); puts(": "); put_dec(slot_size[i]); puts(" B at "); put_hex((uint32_t)slot_ptr[i]); putc('\n');
+        puts("#"); put_dec(i); puts(": "); put_dec(slot_size[i]); puts(" B at "); put_hex((uintptr_t)slot_ptr[i]); putc('\n');
     }
     if (!any) puts("No allocations\n");
 }
 
-static uint32_t parse_hex(const char *s) {
-    uint32_t v = 0;
+static uint64_t parse_hex(const char *s) {
+    uint64_t v = 0;
     for (;; s++) {
         char c = *s;
         if (c >= '0' && c <= '9') v = v * 16 + (uint32_t)(c - '0');
@@ -675,7 +683,7 @@ static uint32_t parse_hex(const char *s) {
 }
 
 static void cmd_peek(const char *arg) {
-    uint32_t addr = parse_hex(arg) & ~3u;
+    uintptr_t addr = parse_hex(arg) & ~(uintptr_t)3;
     puts("Reading "); put_hex(addr); puts(" ...\n");
     uint32_t v = *(volatile uint32_t *)addr;       /* може викликати Page Fault */
     puts("Value: "); put_hex(v); putc('\n');
@@ -683,8 +691,8 @@ static void cmd_peek(const char *arg) {
 
 static void cmd_vmtest(void) {
     if (!paging_on) { puts("Paging is off\n"); return; }
-    const uint32_t A = 0xD0000000u, B = 0xE0000000u;
-    uint32_t fr = pmm_alloc();
+    const uintptr_t A = 0x2000000000ul, B = 0xE0000000ul;     /* A - вище 4 ГБ */
+    uintptr_t fr = pmm_alloc();
     int ok = fr != 0 && paging_translate(0x100000) == 0x100000;
     ok = ok && paging_map(A, fr, PAGE_WRITE) == 0 && paging_map(B, fr, PAGE_WRITE) == 0;
     if (ok) {
@@ -1219,7 +1227,7 @@ static void cmd_memtest(void) {
     kfree(y); kfree(x); kfree(z);
     heap_get_stats(&b);
     ok = ok && b.blocks == a.blocks && b.free_bytes == a.free_bytes;
-    uint32_t p1 = pmm_alloc(), p2 = pmm_alloc();
+    uintptr_t p1 = pmm_alloc(), p2 = pmm_alloc();
     ok = ok && p1 && p2 && p1 != p2 && pmm_free_count() == f0 - 2;
     pmm_free(p1); pmm_free(p2);
     ok = ok && pmm_free_count() == f0;
@@ -1387,7 +1395,7 @@ static void run(const char *cmd) {
         __asm__ volatile("xor %%edx, %%edx\n mov $1, %%eax\n xor %%ecx, %%ecx\n div %%ecx"
                          : : : "eax", "ecx", "edx");
     } else if (!kstrcmp(cmd, "about")) {
-        puts("Freedom OS 1.4 - x86 teaching kernel (IRQ, paging, tasks, fs, ring 3, disk, GUI, network, TLS)\n");
+        puts("Freedom OS 1.4 - x86-64 teaching kernel (IRQ, paging, tasks, fs, ring 3, disk, GUI, network, TLS)\n");
     } else if (!kstrcmp(cmd, "reboot")) {
         autosync_wait();
         reboot();
@@ -1405,8 +1413,8 @@ static void run(const char *cmd) {
 }
 
 void kernel_main(uint32_t magic, struct mbinfo *mbi) {
-    if (magic == 0x2BADB002 && (mbi->flags & (1u << 12)) && mbi->fb_type == 1 && mbi->fb_bpp == 32 && !mbi->fb_addr_hi) {
-        boot_fb.addr = mbi->fb_addr_lo; boot_fb.pitch = mbi->fb_pitch;
+    if (magic == 0x2BADB002 && (mbi->flags & (1u << 12)) && mbi->fb_type == 1 && mbi->fb_bpp == 32 && mbi->fb_addr_hi < 0x40) {     /* нижче 256 ГБ */
+        boot_fb.addr = (uintptr_t)mbi->fb_addr_hi << 32 | mbi->fb_addr_lo; boot_fb.pitch = mbi->fb_pitch;
         boot_fb.w = mbi->fb_width; boot_fb.h = mbi->fb_height;
         boot_fb.bpp = mbi->fb_bpp; boot_fb.type = mbi->fb_type;
         boot_fb_ok = 1;

@@ -36,8 +36,8 @@ const struct task *task_get(int id) { (void)id; return 0; }
 uint32_t ata_sectors(void) { return 0; }
 const char *ata_model(void) { return ""; }
 int  persist_ready(void) { return 0; }
-uint32_t paging_cr3(void) { return 1; }
-int  paging_map(uint32_t v, uint32_t p, uint32_t f) { (void)v; (void)p; (void)f; return 0; }
+uintptr_t paging_cr3(void) { return 1; }
+int  paging_map(uintptr_t v, uintptr_t p, uint32_t f) { (void)v; (void)p; (void)f; return 0; }
 struct netif *net_active(void) { return net_on ? lan : 0; }
 struct netif *net_if(int i) { (void)i; return 0; }
 
@@ -156,8 +156,7 @@ void task_sleep(uint32_t ticks) {                       /* кінець крок
 }
 
 int main(void) {
-    struct fbinfo fb = { (uint32_t)(uintptr_t)screen, SW * 4, SW, SH, 32, 1 };
-    if ((uintptr_t)screen >> 32) { printf("test_gui: build with -no-pie (gfx.c keeps 32-bit addresses)\n"); return 1; }
+    struct fbinfo fb = { (uintptr_t)screen, SW * 4, SW, SH, 32, 1 };
     srand(1);
     heap_init(heap_mem, sizeof heap_mem);
     fs_init();
