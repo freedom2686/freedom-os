@@ -2,19 +2,24 @@
 
 A small x86 (32-bit) teaching kernel written from scratch in C and assembly.
 Boots via Multiboot (GRUB or QEMU `-kernel`), brings up IRQs, paging, a
-cooperative task scheduler, a RAM file system with optional disk persistence,
-and ring 3 (user-mode) processes with a small syscall ABI.
+preemptive task scheduler, a RAM file system with optional disk persistence,
+ring 3 (user-mode) processes with a small syscall ABI, a graphical desktop,
+a TCP/IP network stack and a simple web browser.
 
 ## Features
 
 - Multiboot-compliant boot (`boot.s`) — runs under GRUB or `qemu -kernel`
 - Interrupts: PIC remap, IRQ0 timer, IRQ1 keyboard (`isr.s`, `kernel.c`)
 - Memory: physical page allocator (`pmm.c`), heap allocator (`heap.c`), paging (`paging.c`)
-- Cooperative scheduler with kernel tasks and user (ring 3) processes (`sched.c`)
+- Preemptive scheduler with kernel tasks and user (ring 3) processes (`sched.c`)
 - In-RAM file system with directories, files, copy/remove (`fs.c`, `fs.h`)
 - ATA/IDE disk driver (`ata.c`) with a simple on-disk persistence format (`persist.c`) — the file system can be saved to and loaded from a real/virtual disk
 - Ring 3 user programs with a syscall interface over `int 0x80` (`user/`)
 - A built-in interactive shell (type commands at the prompt after boot)
+- Graphical desktop (`gui`) with windows, mouse, files, notes and Ukrainian input
+- Ethernet (Intel e1000/e1000e, Realtek RTL8139) with ARP, IPv4, ICMP, UDP, DHCP, DNS and a TCP client
+- Prototype text web browser (HTTP only) in the desktop, and `web` / `get` in the shell
+- Prototype Wi-Fi client (802.11 + WPA2-PSK), currently only with a **simulated** radio — see below
 
 ## Requirements
 
@@ -28,7 +33,8 @@ Build and run on Linux (or WSL) with:
 
 ```sh
 make            # builds freedom.bin (kernel) and all user/*.bin programs
-make run        # boots freedom.bin directly in QEMU with a 16 MB virtual disk (disk.img)
+make run        # boots freedom.bin directly in QEMU with a 16 MB virtual disk (disk.img) and a network card
+make run NIC=rtl8139   # same with another card: e1000 (default), e1000e, rtl8139
 make iso        # builds a bootable freedom.iso via GRUB
 make run-iso    # boots freedom.iso in QEMU
 make test       # builds and runs the host-side unit tests (tests/*.c) with ASan/UBSan
@@ -50,7 +56,7 @@ and take the rest of the line as their argument.
 
 | Command | Description |
 |---|---|
-| `help [fs\|mem\|prog]` | show command help (overall or by topic) |
+| `help [fs\|mem\|prog\|net]` | show command help (overall or by topic) |
 | `clear` | clear the screen |
 | `echo <text>` | print text |
 | `color <0-F>` | change the text color (hex nibble) |
@@ -102,6 +108,64 @@ and take the rest of the line as their argument.
 | `sync` | save the in-RAM file system to disk immediately (also happens automatically) |
 | `format yes` | initialize the attached disk as a Freedom OS volume (**erases it**) |
 
+### Network
+
+| Command | Description |
+|---|---|
+| `net` | show network cards, addresses, link state |
+| `net dhcp` | ask for an address again (DHCP also runs automatically) |
+| `net static <ip> <mask> <gateway> <dns>` | set the address by hand |
+| `ping <host>` | check whether a host answers |
+| `dns <host>` | look up the IP address of a name |
+| `web <url>` | print a web page as text |
+| `get <url> <file>` | download a file (up to 64 KB) |
+| `wifi` | Wi-Fi state |
+| `wifi scan`, `wifi connect <name> [password]`, `wifi disconnect` | use a wireless network |
+| `wifi sim [off]` | turn the simulated radio and access points on or off |
+| `lspci` | list PCI devices (vendor:device IDs) |
+
+Ctrl+C cancels a running network command.
+
+## Browser
+
+Start the desktop (`gui`), open the menu and choose **Браузер**. Type an address
+or search words and press Enter. Arrows, PageUp/PageDown, Home/End, Space, the
+mouse wheel and the scrollbar scroll; F5 reloads; Backspace goes back.
+
+It is a prototype and shows text only: headings, lists, links, preformatted
+text, UTF-8 and windows-1251. Not supported yet:
+
+- **HTTPS.** Only `http://` pages open directly. For an `https://` page the
+  browser offers a text version through [FrogFind](http://frogfind.com), a
+  third-party service that sees the address and the page. Search also uses it.
+- Images, CSS, JavaScript, forms, cookies and `#anchors`
+- Pages over 1 MB (the beginning is shown)
+
+Everything travels unencrypted, so don't open anything private with it.
+
+## Wi-Fi: what works and what doesn't
+
+There is **no driver for any real Wi-Fi card yet**, so the system cannot join a
+real wireless network. `lspci` and `wifi` report a card if one is present.
+
+What exists is the hardware-independent part (`wifi.c`, `crypto.c`): scanning,
+authentication, association, the WPA2 4-way handshake and CCMP encryption. A
+driver has to provide the four things in `struct wifi_radio` (`wifi.h`): MAC
+address, send a frame, set the channel, poll for received frames.
+
+To exercise that code there is a simulator (`wifi_sim.c`) with two made-up
+access points bridged to the Ethernet card. In the shell:
+
+```
+wifi sim
+wifi scan
+wifi connect Freedom-Sim freedom123
+net
+```
+
+or use the **Мережа** window in the desktop. Only open and WPA2-PSK (CCMP)
+networks are supported; WPA3 and enterprise networks are not.
+
 ## User-mode programs (`/bin`, ring 3)
 
 Run any of these with `run <name> [args]` or just `<name> [args]` at the
@@ -151,6 +215,15 @@ ata.c / ata.h            IDE/ATA disk driver
 persist.c / persist.h    on-disk persistence format for the file system
 pmm.c, heap.c, paging.c  physical memory, heap, and virtual memory
 mem.h                    shared memory/paging declarations
+gfx.c, font.c, gui.c     framebuffer graphics, bitmap font, desktop and windows
+pci.c, nic.h             PCI scan, network driver interface
+e1000.c, rtl8139.c       Ethernet drivers
+net.c / net.h            network stack: ARP, IPv4, ICMP, UDP, DHCP, DNS, TCP
+wifi.c, wifi_sim.c       Wi-Fi client and the simulated access points
+crypto.c                 SHA-1, PBKDF2, AES, CCMP for WPA2
+http.c, html.c           HTTP client, HTML parser and text layout
+browser.c, netui.c       browser window, network window
+klib.c / klib.h          memcpy and small string helpers
 linker.ld                kernel linker script
 user/                    ring-3 user programs + user-mode linker script (user.ld) + ulib.h
 tests/                   host-side unit tests (run with `make test`)

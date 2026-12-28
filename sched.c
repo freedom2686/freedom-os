@@ -8,6 +8,7 @@
 
 static struct task tasks[MAX_TASKS];
 static int cur = 0;
+volatile int sched_shell_idle = 0;
 static uint32_t now = 0;
 static uint32_t kernel_cr3 = 0, active_cr3 = 0;
 
@@ -25,12 +26,13 @@ void bar_put(int col, const char *s, uint8_t attr) {
 }
 static int slot_col(int id) { return SLOT_X + (id - 1) * SLOT_W; }
 static void slot_clear(int id) {
-    if (id < 1 || id >= MAX_TASKS) return;
+    if (id < 1 || slot_col(id) + SLOT_W > 80) return;
     for (int i = 0; i < SLOT_W; i++) con_set(slot_col(id) + i, 0, ' ', BAR_ATTR);
 }
 static void slot_text(int id, char tag, const char *txt, uint8_t attr) {
     char b[SLOT_W + 1];
     int n = 0;
+    if (slot_col(id) + SLOT_W > 80) return;              /* у статус-барі місце лише для перших шести */
     b[n++] = ' '; b[n++] = tag; b[n++] = (char)('0' + id); b[n++] = ':';
     while (*txt && n < SLOT_W) b[n++] = *txt++;
     while (n < SLOT_W) b[n++] = ' ';
@@ -79,10 +81,16 @@ static uint32_t pick_next(uint32_t cur_esp, int tick) {
     for (int i = 0; i < MAX_TASKS; i++)
         if (tasks[i].state == T_SLEEPING && (int32_t)(now - tasks[i].wake) >= 0)
             tasks[i].state = T_READY;
+    int next = -1;
     for (int k = 1; k <= MAX_TASKS; k++) {            /* round-robin */
         int i = (cur + k) % MAX_TASKS;
-        if (tasks[i].state == T_READY) { cur = i; break; }
+        if (tasks[i].state != T_READY) continue;
+        if (next < 0) next = i;
+        if (i == 0 && sched_shell_idle) continue;
+        next = i;
+        break;
     }
+    if (next >= 0) cur = next;
     struct task *t = &tasks[cur];
     if (t->is_user) tss_set_esp0(t->kstack_top);      /* куди CPU переключиться при перериванні з ring 3 */
     uint32_t want = t->cr3 ? t->cr3 : kernel_cr3;
@@ -238,13 +246,11 @@ int task_create_user(const char *name, const uint8_t *img, uint32_t size, int cw
     return id;
 }
 
+/* Через системний виклик sleep: він одразу віддає процесор іншим, а не чекає кінця кванта.
+ * Шелл (задача 0) спати не можна - він завжди має бути готовий. */
 void task_sleep(uint32_t ticks) {
-    int me = cur;
-    uint32_t f = irq_save();
-    tasks[me].wake = now + ticks;
-    tasks[me].state = T_SLEEPING;
-    irq_restore(f);
-    while (tasks[me].state == T_SLEEPING) __asm__ volatile("hlt");
+    uint32_t n = 3;
+    __asm__ volatile("int $0x80" : "+a"(n) : "b"(ticks) : "memory");
 }
 
 int task_kill(int id) {

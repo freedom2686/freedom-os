@@ -13,7 +13,7 @@ struct regs {
 /* Якщо перервано код ring 3, CPU додатково кладе ESP і SS користувача. */
 struct uregs { struct regs r; uint32_t useresp, ss; };
 
-#define MAX_TASKS  7          /* задача 0 = шелл, 1..6 = робочі */
+#define MAX_TASKS  10         /* задача 0 = шелл, 1..9 = робочі (net, gui, browser і програми) */
 #define STACK_SIZE 8192
 enum { T_UNUSED = 0, T_READY, T_SLEEPING, T_ZOMBIE, T_NEW, T_WAITKEY };
 
@@ -60,6 +60,7 @@ uint32_t sched_wait_key(uint32_t esp);               /* заблокувати �
 int  sched_deliver_key(char c);                       /* віддати клавішу процесу, що чекає (1 = віддано) */
 struct task *sched_cur_task(void);
 uint32_t sched_now(void);
+extern volatile int sched_shell_idle;                 /* 1 = шелл лише чекає на клавішу: не віддавати йому кванти, поки є робота */
 
 void tss_set_esp0(uint32_t esp0);                     /* реалізовано в kernel.c */
 

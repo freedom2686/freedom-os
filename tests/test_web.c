@@ -1,0 +1,170 @@
+/* URL, HTTP-відповіді, HTML і розкладка: make test */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "../http.h"
+#include "../html.h"
+#include "../net.h"
+#include "../mem.h"
+
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); exit(1); } } while (0)
+
+void *kmalloc(uint32_t n) { return malloc(n); }
+void kfree(void *p) { free(p); }
+
+/* "сервер": віддає resp порціями по 7 байт; кожне tcp_open бере наступну відповідь */
+static const char *resp[12]; static int nresp, cur = -1; static uint32_t pos; static char asked[2048];
+int net_resolve(const char *h, uint32_t *ip, volatile int *a) { (void)h; (void)a; *ip = 1; return 0; }
+int tcp_open(uint32_t ip, uint16_t p, volatile int *a) { (void)ip; (void)p; (void)a; pos = 0; return ++cur < nresp ? 0 : NET_EREFUSED; }
+int tcp_send(int c, const void *d, uint32_t n) { (void)c; CHECK(n < sizeof asked); memcpy(asked, d, n); asked[n] = 0; return 0; }
+int tcp_recv(int c, void *b, uint32_t max, uint32_t t, volatile int *a) {
+    (void)c; (void)t; (void)a;
+    uint32_t n = (uint32_t)strlen(resp[cur]) - pos;
+    if (n > 7) n = 7;
+    if (n > max) n = max;
+    memcpy(b, resp[cur] + pos, n); pos += n;
+    return (int)n;
+}
+void tcp_close(int c) { (void)c; }
+const char *net_strerror(int e) { (void)e; return "net"; }
+
+static void join(const char *b, const char *r, const char *want) {
+    char o[URL_MAX];
+    int e = url_join(b, r, o);
+    if (!want ? e == 0 : (e || strcmp(o, want))) { printf("FAIL join %s + %s = %s\n", b, r, e ? "(error)" : o); exit(1); }
+}
+static void urls(void) {
+    struct url u;
+    CHECK(!url_parse("Example.com", &u) && !strcmp(u.host, "example.com") && u.port == 80 && !strcmp(u.path, "/"));
+    CHECK(!url_parse("http://a.b:8080/x y?q=\xD1\x96#z", &u) && u.port == 8080 && !strcmp(u.path, "/x%20y?q=%D1%96"));
+    CHECK(!url_parse("https://a.b?x", &u) && u.https && !strcmp(u.path, "/?x"));
+    CHECK(!url_parse("http://a.b/\r\nEvil: 1", &u) && !strchr(u.path, '\n') && !strchr(u.path, '\r'));
+    CHECK(url_parse("ftp://a", &u) && url_parse("http://", &u) && url_parse("http://a b/", &u) && url_parse("http://a:99999/", &u) && url_parse("http://u@h/", &u));
+    const char *b = "http://h.com/d/e/f.html?q=1#frag";
+    join(b, "g", "http://h.com/d/e/g"); join(b, "../g", "http://h.com/d/g"); join(b, "../../../g", "http://h.com/g");
+    join(b, "/g", "http://h.com/g"); join(b, "//x.y/z", "http://x.y/z"); join(b, "?a=/../b", "http://h.com/d/e/f.html?a=/../b");
+    join(b, "./", "http://h.com/d/e/"); join(b, "..", "http://h.com/d/"); join(b, "https://s/", "https://s/");
+    join("http://h.com", "g", "http://h.com/g"); join("http://h.com?x=1", "g", "http://h.com/g"); join("http://h.com", "../g", "http://h.com/g");
+    join(b, "mailto:a@b", 0); join(b, "javascript:alert(1)", 0); join(b, "about:home", "about:home");
+    printf("url ok\n");
+}
+
+static int get(const char *url, struct http_resp *r) { struct http_progress p = { 0, 0, 0 }; cur = -1; return http_get(url, r, &p); }
+static void http(void) {
+    struct http_resp r;
+    nresp = 1;
+    resp[0] = "HTTP/1.1 200 OK\r\nContent-Type: Text/HTML; charset=\"UTF-8\"\r\nContent-Length: 5\r\n\r\nhelloEXTRA";
+    CHECK(!get("http://a/", &r) && r.status == 200 && r.len == 5 && !memcmp(r.body, "hello", 5) && !strcmp(r.type, "text/html") && !strcmp(r.charset, "utf-8") && !r.truncated);
+    CHECK(strstr(asked, "GET / HTTP/1.1\r\nHost: a\r\n") == asked);
+    http_free(&r);
+    resp[0] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;x=y\r\nhello\r\nA\r\n, chunked!\r\n0\r\n\r\n";
+    CHECK(!get("http://a/", &r) && r.len == 15 && !memcmp(r.body, "hello, chunked!", 15) && !r.truncated); http_free(&r);
+    resp[0] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\nFF\r\ncut";
+    CHECK(!get("http://a/", &r) && r.len == 8 && r.truncated); http_free(&r);
+    resp[0] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFFF\r\nhello";
+    CHECK(!get("http://a/", &r) && r.truncated); http_free(&r);
+    resp[0] = "HTTP/1.0 404 Not Found\n\nno";
+    CHECK(!get("http://a/", &r) && r.status == 404 && r.len == 2 && !strcmp(r.reason, "Not Found")); http_free(&r);
+    resp[0] = "garbage that is not http at all"; CHECK(get("http://a/", &r) == HTTP_EPROTO);
+    resp[0] = "HTTP/1.1 200 OK\r\nX: y"; CHECK(get("http://a/", &r) == HTTP_EPROTO);
+    nresp = 2;
+    resp[0] = "HTTP/1.1 302 Found\r\nLocation: ../b?c\r\n\r\n"; resp[1] = "HTTP/1.1 200 OK\r\n\r\nok";
+    CHECK(!get("http://h/x/y/z", &r) && !strcmp(r.url, "http://h/x/b?c") && r.len == 2); http_free(&r);
+    resp[0] = "HTTP/1.1 301 Moved\r\nLocation: https://h/\r\n\r\n";
+    CHECK(get("http://h/", &r) == HTTP_EHTTPS && !strcmp(r.url, "https://h/"));
+    nresp = 12; for (int i = 0; i < 12; i++) resp[i] = "HTTP/1.1 302 Found\r\nLocation: /loop\r\n\r\n";
+    CHECK(get("http://h/", &r) == HTTP_EREDIR);
+    printf("http ok\n");
+}
+
+/* сторінка -> текст: '|' новий рядок, '||' абзац, {посилання} */
+static void render(const struct page *p, char *o) {
+    int link = -1;
+    *o = 0;
+    for (uint32_t i = 0; i < p->nruns; i++) {
+        const struct hrun *r = &p->runs[i];
+        if (r->link != link && link >= 0) strcat(o, "}");
+        strcat(o, r->brk == 2 ? "||" : r->brk ? "|" : "");
+        if (r->link != link && r->link >= 0) strcat(o, "{");
+        link = r->link;
+        strncat(o, p->text + r->off, r->len);
+    }
+    if (link >= 0) strcat(o, "}");
+}
+static void html1(const char *src, const char *cs, const char *want) {
+    char o[4096];
+    struct page *p = html_parse((const uint8_t *)src, (uint32_t)strlen(src), cs, 0);
+    render(p, o);
+    if (strcmp(o, want)) { printf("FAIL html: %s\n got: %s\nwant: %s\n", src, o, want); exit(1); }
+    page_free(p);
+}
+static void html(void) {
+    html1("<p>Hello,\n   <b>big</b>  world<p>two", 0, "Hello, big world||two");
+    html1("<title>T &amp; t</title><script>if (a<b) x('<p>no');</script><style>p{}</style>text<!-- <b>no --> end", 0, "text end");
+    html1("<a href='/x?a=1&amp;b=2'>link</a>, more", 0, "{link}, more");
+    html1("see <a href=x>this</a> page", 0, "see {this} page");
+    html1("<ul><li>a<li>b<ol><li>c</ol></ul>z", 0, "\xE2\x80\xA2 a|\xE2\x80\xA2 b|1. c||z");
+    html1("1 < 2 & 3 &gt; 2 &unknown; &#1110;&#x456; &eacute;", 0, "1 < 2 & 3 > 2 &unknown; \xD1\x96\xD1\x96 e");
+    html1("<h1>Head</h1>body<br>next<br><br>far", 0, "Head||body|next||far");
+    html1("\xCF\xF0\xE8\xE2\xB3\xF2", "windows-1251", "\xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD1\x96\xD1\x82");
+    html1("<meta charset=windows-1251>\xB3", 0, "\xD1\x96");
+    html1("caf\xE9 \x93q\x94", 0, "cafe \"q\"");
+    html1("\xE2\x80\x9Cquote\xE2\x80\x9D \xE2\x80\x93 \xF0\x9F\x98\x80 \xC4\x8D\xC5\xBE", 0, "\"quote\" - cz");
+    html1("<table><tr><td>a<td>b<tr><td>c</table>", 0, "a  b|c");
+    html1("<pre>\n a\n  b</pre>c", 0, " a\n  b||c");
+    html1("<img alt='pic'><img><a href=x><img></a>", 0, "[pic]{[img]}");
+    html1("<a title=\"a>b\" href=q>x</a>", 0, "{x}");
+    html1("<title>never closed <body>shown", 0, "shown");
+    html1("", 0, ""); html1("<", 0, "<"); html1("<a", 0, ""); html1("&", 0, "&"); html1("<!--", 0, "");
+
+    const char *s = "<a href='/x?a=1&amp;b=2'>l</a>";
+    struct page *p = html_parse((const uint8_t *)s, (uint32_t)strlen(s), 0, 0);
+    CHECK(p->nlinks == 1 && !strcmp(p->lpool + p->links[0], "/x?a=1&b=2"));
+    page_free(p);
+
+    s = "<p>aaaa bbbb cccc dddddddddddddddddddddddd<h1>HHHH HHHH</h1>";
+    p = html_parse((const uint8_t *)s, (uint32_t)strlen(s), 0, 0);
+    struct layout l = { 0, 0, 0, 0 };
+    page_layout(p, 80, &l);                                          /* 10 символів у рядку */
+    CHECK(l.n == 7 && l.f[0].len == 9 && l.f[1].len == 4 && l.f[1].y == LINE_H && l.f[2].y == 2 * LINE_H && l.f[2].len == 10 && l.f[4].len == 4);
+    CHECK(l.f[6].y - l.f[5].y == 2 * LINE_H);
+    layout_free(&l); page_free(p);
+    printf("html ok\n");
+}
+
+static void fuzz(void) {
+    static const char *const bits[] = { "<p>", "<a href=\"", "\">", "</a>", "<ul>", "<li>", "</ul>", "<ol>", "<pre>", "</pre>", "<!--", "-->", "<script>", "</script>", "&#x", "&amp", ";", "<h1>",
+        "\xD0", "\xE2\x82", "\xF0\x9F", "word ", "longlonglonglonglonglonglonglonglong", "\n", "\t", "<img alt='", "'", "<title>", "</title>", "<", ">", "=", "/", "<hr>", "<td>", "<input type=text value=", "\"", "&", "HTTP/1.1 200", "\r\n", "charset=" };
+    for (int it = 0; it < 30000; it++) {
+        uint32_t n = 0, cap = (uint32_t)rand() % 400;
+        uint8_t *b = malloc(cap + 1);
+        while (n < cap) {
+            const char *t = bits[(uint32_t)rand() % (sizeof bits / sizeof bits[0])];
+            uint32_t k = (uint32_t)strlen(t);
+            if (rand() % 5 == 0) { b[n++] = (uint8_t)rand(); continue; }
+            if (k > cap - n) k = cap - n;
+            memcpy(b + n, t, k); n += k;
+        }
+        uint8_t *e = malloc(n ? n : 1); memcpy(e, b, n);
+        static const char *const cs[] = { "", "windows-1251", "iso-8859-1", "utf-8" };
+        struct page *p = html_parse(e, n, cs[rand() % 4], rand() % 8 == 0);
+        struct layout l = { 0, 0, 0, 0 };
+        for (int w = 8; w < 700; w = w * 3 + 5) {
+            page_layout(p, w, &l);
+            for (uint32_t i = 0; i < l.n; i++) {
+                CHECK(l.f[i].off + l.f[i].len <= p->tlen && l.f[i].run < p->nruns);
+                CHECK(!i || l.f[i].y >= l.f[i - 1].y);
+            }
+        }
+        layout_free(&l); page_free(p); free(b);
+        struct http_resp r; char loc[URL_MAX];
+        memset(&r, 0, sizeof r);
+        r.buf = e;
+        if (n > 20 && rand() % 2) memcpy(e, "HTTP/1.1 200 OK\r\n", 17);
+        if (!http_parse(&r, n, loc)) CHECK(r.body + r.len <= e + n);
+        free(e);
+    }
+    printf("fuzz ok\n");
+}
+
+int main(void) { srand(3); urls(); http(); html(); fuzz(); return 0; }

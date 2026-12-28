@@ -10,6 +10,9 @@ iso/root/
 tests/test_mem
 tests/test_fs
 tests/test_persist
+tests/test_crypto
+tests/test_web
+tests/test_net
 
 # JetBrains IDE
 .idea/

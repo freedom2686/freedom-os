@@ -10,6 +10,8 @@
 #include "mem.h"
 #include "ata.h"
 #include "persist.h"
+#include "net.h"
+#include "browser.h"
 
 extern int gui_active;
 extern uint32_t sys_ram_kb;
@@ -27,9 +29,10 @@ static inline uint8_t inb(uint16_t p) { uint8_t v; __asm__ volatile("inb %1, %0"
 #define TERM_H  (CON_H * 16)
 #define MENU_W  210
 #define MENU_ITEM 28
-#define MENU_N  5
+#define MENU_N  7
 #define MENU_H  (MENU_N * MENU_ITEM + 8)
 #define BTN_X   4
+#define NET_X   232                             /* індикатор мережі: відступ від правого краю */
 
 #define C_WHITE   0xFFFFFF
 #define C_TITLE_F 0x2D6CDF
@@ -44,10 +47,13 @@ static const uint32_t vga_pal[16] = {
 };
 
 /* ================= PS/2 миша ================= */
-static volatile int mx = 512, my = 384, mbtn = 0;
+static volatile int mx = 512, my = 384, mbtn = 0, mwheel = 0;
+static volatile int press = 0, press_x, press_y;       /* натискання, яке стільниця ще не обробила: короткий клік міг би загубитись між кадрами */
 static volatile int gui_dirty = 1;
 static int mouse_cycle = 0, mouse_ready = 0;
-static uint8_t mouse_pkt[3];
+static int mouse_len = 3;                       /* 4, якщо є коліщатко */
+static uint8_t mouse_pkt[4];
+void mouse_set_wheel(int on) { mouse_len = on ? 4 : 3; }
 
 void sys_mouse_enable(void);                    /* kernel.c: безпечна ініціалізація i8042 і миші */
 static void mouse_init(void) {
@@ -59,7 +65,7 @@ void mouse_byte(uint8_t b) {                    /* викликається з i
     if (!gui_active) return;
     if (mouse_cycle == 0 && !(b & 0x08)) return;   /* перший байт пакета завжди має біт 3 - ресинхронізація */
     mouse_pkt[mouse_cycle++] = b;
-    if (mouse_cycle < 3) return;
+    if (mouse_cycle < mouse_len) return;
     mouse_cycle = 0;
     if (mouse_pkt[0] & 0xC0) return;               /* переповнення */
     int dx = mouse_pkt[1], dy = mouse_pkt[2];
@@ -69,7 +75,9 @@ void mouse_byte(uint8_t b) {                    /* викликається з i
     int nx = mx + dx, ny = my - dy;
     mx = nx < 0 ? 0 : (nx >= w ? w - 1 : nx);
     my = ny < 0 ? 0 : (ny >= h ? h - 1 : ny);
+    if ((mouse_pkt[0] & 1) && !(mbtn & 1)) { press = 1; press_x = mx; press_y = my; }
     mbtn = mouse_pkt[0] & 7;
+    if (mouse_len == 4) mwheel += (int8_t)(mouse_pkt[3] << 4) >> 4;       /* молодші 4 біти зі знаком */
     gui_dirty = 1;
 }
 
@@ -110,7 +118,7 @@ static void hms(uint32_t secs, char *out) {
 }
 
 /* ================= вікна ================= */
-enum { K_TERM, K_FILES, K_NOTES, K_ABOUT };
+enum { K_TERM, K_FILES, K_NOTES, K_BROWSER, K_NET, K_ABOUT };
 struct win {
     int used, kind, x, y, w, h;
     int sel, dir;                       /* файли: вибраний рядок, поточний каталог */
@@ -139,7 +147,8 @@ static uint32_t title_tick = 0;
 static int title_id = -1;
 
 static const char *kind_name(int k) {
-    return k == K_TERM ? "Термінал" : k == K_FILES ? "Файли" : k == K_NOTES ? "Блокнот" : "Про систему";
+    static const char *const n[] = { "Термінал", "Файли", "Блокнот", "Браузер", "Мережа", "Про систему" };
+    return n[k];
 }
 
 static void raise_win(int id) {
@@ -168,8 +177,9 @@ static void notes_load(struct win *w) {
     irq_restore(f);
 }
 
+static void win_close(int id);
 static int win_open(int kind, const char *path) {
-    if (kind == K_TERM || kind == K_ABOUT)
+    if (kind != K_FILES && kind != K_NOTES)                    /* решта вікон - по одному */
         for (int i = 0; i < MAXW; i++)
             if (wins[i].used && wins[i].kind == kind) { wins[i].minimized = 0; raise_win(i); return i; }
     int id = -1;
@@ -185,6 +195,8 @@ static int win_open(int kind, const char *path) {
     case K_TERM:  w->x = 24 + off;  w->y = 14 + off;  w->w = TERM_W + 2; w->h = TERM_H + TITLE_H + 1; w->minw = 240; w->minh = 120; break;
     case K_FILES: w->x = 110 + off; w->y = 50 + off;  w->w = 440; w->h = 380; w->minw = 400; w->minh = 200; break;
     case K_NOTES: w->x = 150 + off; w->y = 80 + off;  w->w = 540; w->h = 380; w->minw = 320; w->minh = 180; break;
+    case K_BROWSER: w->x = 60 + off; w->y = 24 + off; w->w = 820; w->h = 620; w->minw = 480; w->minh = 240; break;
+    case K_NET:   w->x = 200 + off; w->y = 60 + off;  w->w = 580; w->h = 440; w->minw = 560; w->minh = 360; netui_open(); break;
     default:      w->x = 330;       w->y = 130;       w->w = 390; w->h = 260; w->minw = 320; w->minh = 200; break;
     }
     if (kind == K_NOTES) {
@@ -192,6 +204,7 @@ static int win_open(int kind, const char *path) {
         notes_load(w);
     }
     zo[nz++] = id;
+    if (kind == K_BROWSER && browser_open()) { win_close(id); return -1; }
     return id;
 }
 
@@ -354,7 +367,7 @@ static void draw_about(int cx, int cy, int cw, int ch) {
     gfx_rect(cx, cy, cw, ch, 0xF4F4F4);
     char b[96], t[24];
     gfx_text_scaled(cx + 16, cy + 12, "Freedom OS", 0x2D6CDF, 2);
-    gfx_text(cx + 16, cy + 52, "Версія 1.2 · написана мовою C з нуля", 0x333333, -1);
+    gfx_text(cx + 16, cy + 52, "Версія 1.3 · написана мовою C з нуля", 0x333333, -1);
     b[0] = 0; u2s(sys_ram_kb / 1024, t); scat(scat(scat(b, "Пам'ять: "), t), " МБ");
     gfx_text(cx + 16, cy + 84, b, 0x111111, -1);
     b[0] = 0;
@@ -380,9 +393,10 @@ static void draw_window(int id, int focused) {
     if (!w->maximized) gfx_rect(w->x + 5, w->y + 5, w->w, w->h, 0x0A1424);        /* тінь */
     gfx_rect(w->x, w->y, w->w, w->h, 0x15151F);
     gfx_rect(w->x + 1, w->y + 1, w->w - 2, TITLE_H - 1, focused ? C_TITLE_F : C_TITLE_U);
-    char t[FS_PATH_MAX + 24];
+    char t[FS_PATH_MAX + 48];
     t[0] = 0; scat(t, kind_name(w->kind));
     if (w->kind == K_NOTES) scat(scat(t, " — "), w->path);
+    if (w->kind == K_BROWSER && browser_title()) scat(scat(t, " — "), browser_title());
     gfx_clip(w->x + 1, w->y, w->w - 80, TITLE_H);
     gfx_text(w->x + 10, w->y + 4, t, C_WHITE, -1);
     gfx_noclip();
@@ -401,6 +415,8 @@ static void draw_window(int id, int focused) {
     case K_TERM:  gfx_rect(cx, cy, cw, ch, 0x000000); draw_terminal(w, cx, cy); break;
     case K_FILES: draw_files(w, cx, cy, cw, ch); break;
     case K_NOTES: draw_notes(w, cx, cy, cw, ch); break;
+    case K_BROWSER: browser_draw(cx, cy, cw, ch); break;
+    case K_NET:   netui_draw(cx, cy, cw, ch); break;
     default:      draw_about(cx, cy, cw, ch); break;
     }
     gfx_noclip();
@@ -409,7 +425,7 @@ static void draw_window(int id, int focused) {
             for (int b = 0; a + b < 3; b++) gfx_rect(w->x + w->w - 5 - a * 4, w->y + w->h - 5 - b * 4, 2, 2, 0x8A8A99);
 }
 
-static const char *menu_text[MENU_N] = { "Термінал", "Файли", "Блокнот", "Про систему", "Перезавантажити" };
+static const char *menu_text[MENU_N] = { "Термінал", "Файли", "Блокнот", "Браузер", "Мережа", "Про систему", "Перезавантажити" };
 
 static void draw_taskbar(void) {
     int W = gfx_w(), H = gfx_h(), y0 = H - TASK_H;
@@ -428,6 +444,8 @@ static void draw_taskbar(void) {
         gfx_noclip();
         bx += 146;
     }
+    struct netif *na = net_active();                                            /* індикатор мережі; клік відкриває "Мережа" */
+    gfx_text(W - NET_X, y0 + 8, na ? (na == net_if(IF_WLAN) ? "Wi-Fi" : "LAN") : "офлайн", na ? 0x7BE495 : 0x9AA3B5, -1);
     gfx_text(W - 168, y0 + 8, kb_is_ua() ? "УК" : "EN", 0xFFD166, -1);
     char t[12]; hms(sched_now() / 100, t);
     gfx_text(W - 100, y0 + 8, t, C_WHITE, -1);
@@ -514,7 +532,9 @@ static void menu_action(int item) {
     case 0: win_open(K_TERM, 0); break;
     case 1: win_open(K_FILES, 0); break;
     case 2: win_open(K_NOTES, 0); break;
-    case 3: win_open(K_ABOUT, 0); break;
+    case 3: win_open(K_BROWSER, 0); break;
+    case 4: win_open(K_NET, 0); break;
+    case 5: win_open(K_ABOUT, 0); break;
     default: sys_reboot(); break;               /* зберігає файли на диск і перезавантажує */
     }
 }
@@ -630,7 +650,8 @@ static void content_click(int id, int x, int y) {
         } else { w->sel = k; w->click_item = k; w->click_tick = now; }
     } else if (w->kind == K_NOTES) {
         if (inside(x, y, cx + 6, cy + 4, 170, 22)) notes_save(w);
-    }
+    } else if (w->kind == K_BROWSER) browser_press(x - cx, y - cy);
+    else if (w->kind == K_NET) netui_press(x - cx, y - cy);
 }
 
 static void win_toggle_max(struct win *w) {
@@ -675,7 +696,6 @@ static int hover_kind(int x, int y) {                /* який курсор п
 
 static void mouse_down(int x, int y) {
     int W = gfx_w(), H = gfx_h();
-    (void)W;
     if (menu_open) {
         int y0 = H - TASK_H - MENU_H;
         menu_open = 0;
@@ -688,6 +708,7 @@ static void mouse_down(int x, int y) {
     }
     if (y >= H - TASK_H) {
         if (x >= BTN_X && x < BTN_X + 112) { menu_open = 1; return; }
+        if (x >= W - NET_X && x < W - 176) { win_open(K_NET, 0); return; }
         int bx = 130;
         for (int i = 0; i < MAXW; i++) {
             if (!wins[i].used) continue;
@@ -725,6 +746,11 @@ static void mouse_down(int x, int y) {
 }
 
 /* ================= задача стільниці ================= */
+static void browser_mouse(int x, int y, int down) {
+    int id = focus_id();
+    if (id >= 0 && wins[id].kind == K_BROWSER) browser_move(x - wins[id].x - 1, y - wins[id].y - TITLE_H, down);
+}
+
 static void gui_task(void *arg) {
     (void)arg;
     int pmx = -1, pmy = -1, pb = 0;
@@ -760,21 +786,33 @@ static void gui_task(void *arg) {
                 if (nx > W - 60) nx = W - 60;
                 w->x = nx; w->y = ny;
             }
+            if (drag < 0 && rs_win < 0) browser_mouse(x, y, b & 1);
             pmx = x; pmy = y;
         }
-        if ((b & 1) && !(pb & 1)) { mouse_down(x, y); gui_dirty = 1; }
-        if (!(b & 1) && (pb & 1)) { drag = -1; rs_win = -1; }
+        if (mwheel) {
+            uint32_t f = irq_save();
+            int dz = mwheel; mwheel = 0;
+            irq_restore(f);
+            int bw = focus_id();
+            if (bw >= 0 && wins[bw].kind == K_BROWSER) { browser_wheel(dz); gui_dirty = 1; }
+        }
+        int pressed = press;
+        if (pressed) { press = 0; mouse_down(press_x, press_y); gui_dirty = 1; }
+        if (!(b & 1) && ((pb & 1) || pressed)) { drag = -1; rs_win = -1; browser_mouse(x, y, 0); gui_dirty = 1; }
         pb = b;
         int k;
         while ((k = gk_pop()) >= 0) {
             int fid = focus_id();
             if (fid >= 0 && wins[fid].kind == K_NOTES) notes_key(&wins[fid], (uint8_t)k);
             else if (fid >= 0 && wins[fid].kind == K_FILES) files_key(&wins[fid], (uint8_t)k);
+            else if (fid >= 0 && wins[fid].kind == K_BROWSER) browser_key((uint8_t)k);
+            else if (fid >= 0 && wins[fid].kind == K_NET) netui_key((uint8_t)k);
             gui_dirty = 1;
         }
         int ck = rs_win >= 0 ? kind_from_edges(rs_edges) : (drag >= 0 ? CUR_ARROW : hover_kind(x, y));
         if (ck != cursor_kind) { cursor_kind = ck; gui_dirty = 1; }
         if (con_take_dirty()) gui_dirty = 1;
+        if (browser_tick() | netui_tick()) gui_dirty = 1;
         uint32_t sec = sched_now() / 100, blink = sched_now() / 50;
         if (sec != last_sec) sys_autosync();             /* раз на секунду: зміни від програм і термінала теж на диск */
         if (sec != last_sec || blink != last_blink) { last_sec = sec; last_blink = blink; gui_dirty = 1; }
@@ -814,7 +852,7 @@ int gui_start(const struct fbinfo *fb) {
     if (r != GFX_OK) return r;
     for (int i = 0; i < MAXW; i++) wins[i].used = 0;
     nz = 0; menu_open = 0; drag = -1; gui_quit = 0; gui_dirty = 1; gk_h = gk_t = 0;
-    mx = gfx_w() / 2; my = gfx_h() / 2; mbtn = 0; mouse_cycle = 0;
+    mx = gfx_w() / 2; my = gfx_h() / 2; mbtn = 0; mwheel = 0; press = 0; mouse_cycle = 0;
     mouse_init();
     cur_init();
     rs_win = -1; cursor_kind = CUR_ARROW;

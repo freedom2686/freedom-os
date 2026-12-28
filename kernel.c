@@ -1,4 +1,4 @@
-/* Freedom OS 1.2: файли в GUI, захист /bin; 1.1: зміна розміру вікон; 1.0: стільниця (вікна, миша), кирилиця (UTF-8) і українська розкладка.
+/* Freedom OS 1.3: мережа (Ethernet, TCP/IP, прототип Wi-Fi) і браузер; 1.2: файли в GUI, захист /bin; 1.1: зміна розміру вікон; 1.0: стільниця (вікна, миша), кирилиця (UTF-8) і українська розкладка.
  * Увага: текстовий режим VGA знає лише CP437, тому весь вивід англійською. */
 #include <stdint.h>
 #include <stddef.h>
@@ -10,6 +10,13 @@
 #include "console.h"
 #include "gfx.h"
 #include "gui.h"
+#include "pci.h"
+#include "net.h"
+#include "wifi.h"
+#include "http.h"
+#include "html.h"
+#include "browser.h"
+#include "klib.h"
 
 #define VGA_W 80
 #define VGA_H 25
@@ -57,7 +64,7 @@ static void update_cursor(void) {
     outb(0x3D4, 15); outb(0x3D5, (uint8_t)(pos & 0xFF));
 }
 static void vga_put(int x, int y, uint32_t cp, uint8_t attr) {
-    VGA[y * VGA_W + x] = ((uint16_t)attr << 8) | (uint8_t)(cp < 0x80 ? cp : '?');
+    VGA[y * VGA_W + x] = ((uint16_t)attr << 8) | (uint8_t)(cp < 0x80 ? cp : cp == 0x2022 ? 7 : cp == 0x2014 ? '-' : '?');   /* 7 - крапка списку в CP437 */
 }
 void con_set(int x, int y, uint32_t cp, uint8_t attr) {
     if (x < 0 || x >= VGA_W || y < 0 || y >= VGA_H) return;
@@ -248,6 +255,7 @@ static volatile char kb_buf[KB_SZ];
 static volatile uint32_t kb_head = 0, kb_tail = 0;
 
 static volatile int fg_interrupt = 0;       /* натиснуто Ctrl+C */
+static volatile int *volatile net_abort_flag = 0;   /* завантаження, яке теж треба скасувати */
 static int kb_ua = 0;                       /* 1 - українська розкладка (працює у графічному режимі) */
 int kb_is_ua(void) { return kb_ua; }
 
@@ -268,13 +276,27 @@ static uint32_t ua_upper(uint32_t cp) {
 }
 
 static void kb_push(char c) {
+    sched_shell_idle = 0;
     if (sched_deliver_key(c)) return;      /* процес, що чекає на клавішу, отримує її першим */
     uint32_t next = (kb_head + 1) % KB_SZ;
     if (next != kb_tail) { kb_buf[kb_head] = c; kb_head = next; }
 }
 
 static void keyboard_byte(uint8_t sc) {
-    static int shift = 0, ctrl = 0, alt = 0;
+    static int shift = 0, ctrl = 0, alt = 0, ext = 0;
+    if (sc == 0xE0) { ext = 1; return; }                    /* префікс "розширених" клавіш (стрілки тощо) */
+    int e = ext; ext = 0;
+    if (e && (sc & 0x7F) == 0x2A) return;                   /* несправжній Shift навколо стрілок */
+    if ((e || sc == 0x3F) && !(sc & 0x80)) {
+        uint8_t k = 0;
+        switch (sc) {
+        case 0x48: k = GK_UP; break;    case 0x50: k = GK_DOWN; break;
+        case 0x49: k = GK_PGUP; break;  case 0x51: k = GK_PGDN; break;
+        case 0x47: k = GK_HOME; break;  case 0x4F: k = GK_END; break;
+        case 0x3F: k = GK_F5; break;
+        }
+        if (k) { if (gui_active && !gui_focus_terminal()) gui_key_push(k); return; }
+    }
     if (sc == 0x38) { alt = 1; if (shift && gui_active) kb_ua ^= 1; return; }       /* Alt+Shift: розкладка */
     if (sc == 0xB8) { alt = 0; return; }
     if (sc == 0x2A || sc == 0x36) { shift = 1; if (alt && gui_active) kb_ua ^= 1; return; }
@@ -284,7 +306,7 @@ static void keyboard_byte(uint8_t sc) {
     if (sc & 0x80 || sc >= 58) return;
     char c = shift ? map_s[sc] : map_n[sc];
     if (!c) return;
-    if (ctrl && (c == 'c' || c == 'C')) { fg_interrupt = 1; return; }
+    if (ctrl && (c == 'c' || c == 'C')) { fg_interrupt = 1; if (net_abort_flag) *net_abort_flag = 1; return; }
     int to_gui = gui_active && !gui_focus_terminal();
     if (ctrl && (c == 's' || c == 'S')) { if (to_gui) gui_key_push(0x13); return; }
     uint32_t cp = (uint8_t)c;
@@ -319,6 +341,16 @@ static int i8042_wait_input(void) {
     for (int i = 0; i < 200000; i++) if (!(inb(0x64) & 2)) return 0;
     return -1;
 }
+static int mouse_read(void) {                    /* байт відповіді миші або -1 */
+    for (int i = 0; i < 200000; i++) {
+        uint8_t st = inb(0x64);
+        if (!(st & 1)) continue;
+        uint8_t b = inb(0x60);
+        if (st & 0x20) return b;
+        keyboard_byte(b);
+    }
+    return -1;
+}
 static int mouse_command(uint8_t cmd) {
     if (i8042_wait_input()) return -1;
     outb(0x64, 0xD4);                            /* наступний байт - мишці */
@@ -343,6 +375,10 @@ void sys_mouse_enable(void) {
     if (!i8042_wait_input()) outb(0x64, 0x60);            /* записати конфігурацію: 0x47 = IRQ1 + IRQ12, трансляція set 1 */
     if (!i8042_wait_input()) outb(0x60, 0x47);
     mouse_command(0xF6);                                  /* параметри за замовчуванням */
+    static const uint8_t knock[] = { 0xF3, 200, 0xF3, 100, 0xF3, 80, 0xF2 };      /* IntelliMouse: ця послідовність вмикає коліщатко */
+    int ok = 1;
+    for (unsigned i = 0; i < sizeof knock; i++) if (mouse_command(knock[i])) ok = 0;
+    mouse_set_wheel(ok && mouse_read() == 3);
     mouse_command(0xF4);                                  /* почати передачу пакетів */
     outb(0x21, (uint8_t)(inb(0x21) & ~0x04));             /* IRQ2 (каскад) і IRQ12 розмаскувати */
     outb(0xA1, (uint8_t)(inb(0xA1) & ~0x10));
@@ -355,9 +391,11 @@ static char getchar(void) {
         if (kb_head != kb_tail) {
             char c = kb_buf[kb_tail];
             kb_tail = (kb_tail + 1) % KB_SZ;
+            sched_shell_idle = 0;
             __asm__ volatile("sti");
             return c;
         }
+        sched_shell_idle = 1;              /* скине kb_push */
         __asm__ volatile("sti; hlt");      /* спимо до наступного переривання */
     }
 }
@@ -677,7 +715,7 @@ static void cmd_ps(void) {
 static void cmd_spawn(const char *arg) {
     int id = spawn_demo(arg);
     if (id == -1) puts("Usage: spawn <counter|spinner|busy|countdown>\n");
-    else if (id < 0) puts("No free task slots (max 6)\n");
+    else if (id < 0) puts("No free task slots\n");
     else { puts("Started task #"); put_dec((uint32_t)id); puts(" ("); puts(arg); puts(")\n"); }
 }
 
@@ -982,6 +1020,163 @@ static void cmd_gui(void) {
     if (r != GUI_OK) { puts("Cannot start the desktop: "); puts(gui_strerror(r)); putc('\n'); }
 }
 
+/* ---------- мережа ---------- */
+static void put_ip(uint32_t ip) { char b[16]; ip_str(ip, b); puts(b); }
+static void put_hex_w(uint32_t v, int digits) { while (digits--) putc("0123456789abcdef"[(v >> (4 * digits)) & 15]); }
+static const char *next_word(const char *s, char *out, int max) {      /* відрізати слово; повертає решту рядка */
+    int n = 0;
+    while (*s == ' ') s++;
+    while (*s && *s != ' ') { if (n < max - 1) out[n++] = *s; s++; }
+    out[n] = 0;
+    while (*s == ' ') s++;
+    return s;
+}
+
+static void cmd_lspci(void) {
+    for (int i = 0; i < pci_count(); i++) {
+        const struct pci_dev *d = pci_get(i);
+        put_hex_w(d->bus, 2); putc(':'); put_hex_w(d->dev, 2); putc('.'); put_hex_w(d->fn, 1); puts("  ");
+        put_hex_w(d->ven, 4); putc(':'); put_hex_w(d->id, 4); puts("  "); puts(pci_class_name(d)); putc('\n');
+    }
+}
+
+static void net_show(struct netif *n) {
+    static const char *const cfg[] = { "none", "DHCP (searching)", "DHCP (requesting)", "DHCP", "static" };
+    puts(n->name); puts(": "); puts(n->model); puts("\n  mac ");
+    for (int i = 0; i < 6; i++) { if (i) putc(':'); put_hex_w(n->mac[i], 2); }
+    puts("  link "); puts(n->link_up ? "up" : "down"); puts("  config "); puts(cfg[n->cfg]); putc('\n');
+    if (n->ip) {
+        puts("  ip "); put_ip(n->ip); puts("  mask "); put_ip(n->mask);
+        puts("  gateway "); put_ip(n->gw); puts("  dns "); put_ip(n->dns); putc('\n');
+    }
+    puts("  frames: received "); put_dec(n->rx_frames); puts(", sent "); put_dec(n->tx_frames); putc('\n');
+}
+static void cmd_net(const char *arg) {
+    char w[5][24];
+    const char *p = arg;
+    for (int i = 0; i < 5; i++) p = next_word(p, w[i], 24);
+    if (!w[0][0]) {
+        int any = 0;
+        for (int i = 0; i < NET_IFS; i++) if (net_if(i)) { any = 1; net_show(net_if(i)); }
+        if (!any) puts("No supported network card (need Intel e1000/e1000e or Realtek RTL8139, see lspci)\n");
+    } else if (!kstrcmp(w[0], "dhcp")) {
+        for (int i = 0; i < NET_IFS; i++) net_dhcp(i);
+        puts("DHCP restarted, see net\n");
+    } else if (!kstrcmp(w[0], "static") && net_if(IF_ETH)) {
+        uint32_t ip, mask, gw, dns;
+        if (!ip_parse(w[1], &ip) || !ip_parse(w[2], &mask) || !ip_parse(w[3], &gw) || !ip_parse(w[4], &dns)) puts("Usage: net static <ip> <mask> <gateway> <dns>\n");
+        else net_static(IF_ETH, ip, mask, gw, dns);
+    } else puts("Usage: net | net dhcp | net static <ip> <mask> <gateway> <dns>\n");
+}
+
+static int net_fail(int e) { if (e < 0) { puts("Error: "); puts(http_strerror(e)); putc('\n'); } return e < 0; }
+
+static void cmd_ping(const char *arg) {
+    uint32_t ip, ms;
+    if (!*arg) { puts("Usage: ping <host or ip>\n"); return; }
+    fg_interrupt = 0;
+    if (net_fail(net_resolve(arg, &ip, &fg_interrupt))) return;
+    for (int i = 0; i < 4 && !fg_interrupt; i++) {
+        int e = net_ping(ip, &ms, &fg_interrupt);
+        if (e == NET_ETIMEOUT) { puts("No reply from "); put_ip(ip); putc('\n'); continue; }
+        if (net_fail(e)) return;
+        puts("Reply from "); put_ip(ip); puts(": "); if (!ms) puts("<10"); else put_dec(ms); puts(" ms\n");
+        uint32_t t = ticks;
+        while (i < 3 && ticks - t < TIMER_HZ && !fg_interrupt) __asm__ volatile("hlt");
+    }
+}
+static void cmd_dns(const char *arg) {
+    uint32_t ip;
+    if (!*arg) { puts("Usage: dns <host>\n"); return; }
+    fg_interrupt = 0;
+    if (!net_fail(net_resolve(arg, &ip, &fg_interrupt))) { put_ip(ip); putc('\n'); }
+}
+
+/* web <url> - текст сторінки в термінал; get <url> <file> - зберегти як є */
+static void cmd_web(const char *arg, int save) {
+    static char url[URL_MAX];
+    static struct http_resp r;
+    static struct http_progress p;
+    const char *file = next_word(arg, url, sizeof url);
+    if (!url[0] || (save && !*file)) { puts(save ? "Usage: get <url> <file>\n" : "Usage: web <url>\n"); return; }
+    fg_interrupt = 0; p.abort = 0; net_abort_flag = &p.abort;
+    int e = http_get(url, &r, &p);
+    net_abort_flag = 0;
+    if (net_fail(e)) return;
+    puts("HTTP "); put_dec((uint32_t)r.status); puts(", "); put_dec(r.len); puts(" bytes"); puts(r.truncated ? " (incomplete)\n" : "\n");
+    if (save) {
+        int w = 0;
+        if (r.status != 200 || r.truncated) puts("Not saved: the server did not return the whole file\n");
+        else if ((w = fs_write_path(cwd, file, r.body, r.len, 0)) < 0) fs_err(w);
+    } else if (r.type[0] && !kstartswith(r.type, "text/")) puts("Not a text page (use get to save it)\n");
+    else {
+        struct page *pg = html_parse(r.body, r.len, r.charset, r.type[0] && kstrcmp(r.type, "text/html"));
+        struct layout l = { 0, 0, 0, 0 };
+        if (pg) {
+            page_layout(pg, 78 * 8, &l);
+            for (uint32_t i = 0; i < l.n && !fg_interrupt; i++) {
+                const struct frag *q = &l.f[i];
+                if (i && q->y != q[-1].y) putc('\n');
+                if (!i || q->y != q[-1].y) for (int x = 0; x < q->x; x += 8) putc(' ');
+                for (uint32_t k = 0; k < q->len; k++) putc(pg->text[q->off + k]);
+            }
+            putc('\n');
+        }
+        layout_free(&l); page_free(pg);
+    }
+    http_free(&r);
+}
+
+static void wifi_wait(void) {                        /* чекати завершення сканування чи під'єднання */
+    fg_interrupt = 0;
+    while (wifi_state() > WS_IDLE && wifi_state() < WS_UP && !fg_interrupt) if (!net_poll()) net_idle();
+}
+static void cmd_wifi(const char *arg) {
+    char w[12];
+    const char *rest = next_word(arg, w, sizeof w);
+    if (!kstrcmp(w, "sim")) {
+        if (!kstrcmp(rest, "off")) wifi_sim_stop();
+        else if (wifi_sim_start()) puts("Out of memory\n");
+        else puts("SIMULATED radio is on: this is NOT real Wi-Fi, only a test of the Wi-Fi code.\n"
+                  "Try: wifi scan, wifi connect " SIM_SSID " " SIM_PASS "\n");
+        return;
+    }
+    const struct wifi_radio *r = wifi_radio();
+    if (!r) {
+        int cards = 0;
+        for (int i = 0; i < pci_count(); i++) if (pci_is_wifi(pci_get(i))) {
+            cards++;
+            puts("Wi-Fi card "); put_hex_w(pci_get(i)->ven, 4); putc(':'); put_hex_w(pci_get(i)->id, 4); puts(" found, but there is no driver for it yet\n");
+        }
+        if (!cards) puts("No Wi-Fi card found\n");
+        puts("'wifi sim' turns on a simulated access point to test the Wi-Fi code\n");
+        return;
+    }
+    if (!kstrcmp(w, "scan")) {
+        if (wifi_scan()) { puts("Busy: disconnect first (wifi disconnect)\n"); return; }
+        wifi_wait();
+        for (int i = 0; i < wifi_bss_count(); i++) {
+            const struct wifi_bss *b = wifi_bss_get(i);
+            put_dec_w((uint32_t)b->signal, 4); puts("%  ch "); put_dec_w(b->chan, 2);
+            puts(b->sec == SEC_OPEN ? "  open   " : b->sec == SEC_WPA2 ? "  WPA2   " : "  other  "); puts(b->ssid); putc('\n');
+        }
+    } else if (!kstrcmp(w, "connect") && *rest) {
+        char ssid[33];
+        const char *pw = next_word(rest, ssid, sizeof ssid);
+        int e = wifi_connect(ssid, pw);
+        if (!e) { wifi_wait(); e = wifi_state() == WS_UP ? WE_NONE : wifi_error(); }
+        if (e) { puts("Failed: "); puts(wifi_error_name(e)); putc('\n'); }
+        else if (wifi_state() == WS_UP) { puts("Connected to "); puts(wifi_ssid()); puts(", getting an address (see net)\n"); }
+        else wifi_disconnect();                      /* Ctrl+C */
+    } else if (!kstrcmp(w, "disconnect")) wifi_disconnect();
+    else if (!w[0]) {
+        puts("Radio: "); puts(r->name); puts("\nState: "); puts(wifi_state_name(wifi_state()));
+        if (wifi_state() > WS_SCAN) { puts(", network "); puts(wifi_ssid()); }
+        else if (wifi_error()) { puts(" ("); puts(wifi_error_name(wifi_error())); puts(")"); }
+        putc('\n');
+    } else puts("Usage: wifi | wifi scan | wifi connect <name> [password] | wifi disconnect | wifi sim [off]\n");
+}
+
 static void cmd_memtest(void) {
     struct heap_stats a, b;
     heap_get_stats(&a);
@@ -1017,7 +1212,7 @@ static void run(const char *cmd) {
     while (*arg == ' ') arg++;
     if (!kstrcmp(cmd, "help")) {
         puts("Commands:\n"
-             "  help [fs|mem|prog]   more help\n"
+             "  help [fs|mem|prog|net]   more help\n"
              "  clear, echo <t>, color <0-F>, uptime, about, reboot, halt\n"
              "  spawn <kind>   kernel task: counter spinner busy countdown\n"
              "  ps, kill <id>  list / stop tasks and processes\n"
@@ -1034,6 +1229,18 @@ static void run(const char *cmd) {
              "  count, spin    sleep/busy demos\n"
              "  evil, priv, badptr   try to break the kernel (it survives)\n"
              "Add '&' to run in background. Ctrl+C stops a foreground program.\n");
+    } else if (!kstrcmp(cmd, "help net")) {
+        puts("Network commands:\n"
+             "  net            show cards, addresses and link state\n"
+             "  net dhcp       get an address again\n"
+             "  net static <ip> <mask> <gateway> <dns>\n"
+             "  ping <host>    dns <host>\n"
+             "  web <url>      show a web page as text (http only)\n"
+             "  get <url> <file>   download a file (up to 64 KB)\n"
+             "  wifi           Wi-Fi state; scan, connect <name> [password], disconnect\n"
+             "  wifi sim       simulated access point (there are no real Wi-Fi drivers yet)\n"
+             "  lspci          list PCI devices\n"
+             "The graphical browser is in the desktop menu (gui).\n");
     } else if (!kstrcmp(cmd, "help mem")) {
         puts("Memory commands:\n"
              "  mem            memory statistics\n"
@@ -1089,6 +1296,20 @@ static void run(const char *cmd) {
         puts("/\n"); tree(0, 1);
     } else if (!kstrcmp(word, "df")) {
         cmd_df();
+    } else if (!kstrcmp(word, "net")) {
+        cmd_net(arg);
+    } else if (!kstrcmp(word, "lspci")) {
+        cmd_lspci();
+    } else if (!kstrcmp(word, "ping")) {
+        cmd_ping(arg);
+    } else if (!kstrcmp(word, "dns")) {
+        cmd_dns(arg);
+    } else if (!kstrcmp(word, "web")) {
+        cmd_web(arg, 0);
+    } else if (!kstrcmp(word, "get")) {
+        cmd_web(arg, 1);
+    } else if (!kstrcmp(word, "wifi")) {
+        cmd_wifi(arg);
     } else if (!kstrcmp(word, "gui")) {
         cmd_gui();
     } else if (!kstrcmp(word, "disk")) {
@@ -1133,7 +1354,7 @@ static void run(const char *cmd) {
         __asm__ volatile("xor %%edx, %%edx\n mov $1, %%eax\n xor %%ecx, %%ecx\n div %%ecx"
                          : : : "eax", "ecx", "edx");
     } else if (!kstrcmp(cmd, "about")) {
-        puts("Freedom OS 1.2 - x86 teaching kernel (IRQ, paging, tasks, fs, ring 3, disk, GUI)\n");
+        puts("Freedom OS 1.3 - x86 teaching kernel (IRQ, paging, tasks, fs, ring 3, disk, GUI, network)\n");
     } else if (!kstrcmp(cmd, "reboot")) {
         autosync();
         reboot();
@@ -1165,11 +1386,13 @@ void kernel_main(uint32_t magic, struct mbinfo *mbi) {
     mem_init(magic, mbi);
     sched_init();
     bar_fill(0x1F);
-    bar_put(1, "Freedom OS 1.2", 0x1F);
+    bar_put(1, "Freedom OS 1.3", 0x1F);
     fs_init();
     __asm__ volatile("sti");
-    puts("Freedom OS 1.2 booted. Type help.\n\n");
+    puts("Freedom OS 1.3 booted. Type help.\n\n");
     storage_init();
+    net_init();
+    if (net_if(IF_ETH)) { puts("Network: "); puts(net_if(IF_ETH)->model); puts(" (see help net)\n\n"); }
     if (boot_fb_ok) cmd_gui();                   /* графічний режим від GRUB: стільниця одразу */
     char buf[128];
     size_t len = 0;
