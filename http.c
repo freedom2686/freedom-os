@@ -1,6 +1,7 @@
-/* HTTP/1.1 клієнт: лише GET, переадресації, chunked. HTTPS (TLS) поки немає. */
+/* HTTP/1.1 клієнт: лише GET, переадресації, chunked. HTTPS - через tls.c (TLS 1.2, ECDHE+AES-GCM). */
 #include "http.h"
 #include "net.h"
+#include "tls.h"
 #include "klib.h"
 #include "mem.h"
 
@@ -208,17 +209,18 @@ static int fetch(const struct url *u, struct http_resp *r, struct http_progress 
     int e = net_resolve(u->host, &ip, &p->abort);
     if (e) return e;
     p->stage = 2;
-    int c = tcp_open(ip, u->port, &p->abort);
+    int c = u->https ? tls_open(ip, u->port, u->host, &p->abort) : tcp_open(ip, u->port, &p->abort);
     if (c < 0) return c;
     p->stage = 3;
     char *req = kmalloc(URL_MAX + 512);
     r->buf = kmalloc(cap);
-    if (!req || !r->buf) { kfree(req); tcp_close(c); return NET_ENOMEM; }
+    if (!req || !r->buf) { kfree(req); u->https ? tls_close(c) : tcp_close(c); return NET_ENOMEM; }
     ks_cpy(req, "GET ", URL_MAX + 512); ks_cat(req, u->path, URL_MAX + 512);
     ks_cat(req, " HTTP/1.1\r\nHost: ", URL_MAX + 512); ks_cat(req, u->host, URL_MAX + 512);
-    if (u->port != 80) { ks_cat(req, ":", URL_MAX + 512); ks_catu(req, u->port, URL_MAX + 512); }
+    if (u->port != (u->https ? 443u : 80u)) { ks_cat(req, ":", URL_MAX + 512); ks_catu(req, u->port, URL_MAX + 512); }
     ks_cat(req, "\r\n", URL_MAX + 512); ks_cat(req, hdrs, URL_MAX + 512);
-    e = tcp_send(c, req, (uint32_t)strlen(req));
+    uint32_t reqlen = (uint32_t)strlen(req);
+    e = u->https ? tls_send(c, req, reqlen) : tcp_send(c, req, reqlen);
     kfree(req);
     while (!e) {
         if (n == cap) {
@@ -228,13 +230,13 @@ static int fetch(const struct url *u, struct http_resp *r, struct http_progress 
             memcpy(nb, r->buf, n);
             kfree(r->buf); r->buf = nb; cap *= 2;
         }
-        int k = tcp_recv(c, r->buf + n, cap - n, 2000, &p->abort);
+        int k = u->https ? tls_recv(c, r->buf + n, cap - n, 2000, &p->abort) : tcp_recv(c, r->buf + n, cap - n, 2000, &p->abort);
         if (k < 0) { if (!n || k == NET_EABORT) e = k; break; }        /* обрив посередині: що є, те й показуємо */
         if (!k) break;
         n += (uint32_t)k; p->bytes = n;
         if (complete(r->buf, n)) break;
     }
-    tcp_close(c);
+    if (u->https) tls_close(c); else tcp_close(c);
     *total = n;
     return e;
 }
@@ -250,7 +252,6 @@ int http_get(const char *url, struct http_resp *r, struct http_progress *p) {
         p->bytes = 0;
         if (hop > 8) { e = HTTP_EREDIR; break; }
         e = url_parse(r->url, u);
-        if (!e && u->https) e = HTTP_EHTTPS;
         if (!e) e = fetch(u, r, p, &total);
         if (!e) e = http_parse(r, total, loc);
         if (e) break;
@@ -269,9 +270,8 @@ void http_free(struct http_resp *r) { kfree(r->buf); r->buf = r->body = 0; r->le
 const char *http_strerror(int e) {
     switch (e) {
     case HTTP_EURL: return "invalid address";
-    case HTTP_EHTTPS: return "HTTPS is not supported yet (only http://)";
     case HTTP_EPROTO: return "the server sent an invalid HTTP response";
     case HTTP_EREDIR: return "too many redirects";
-    default: return net_strerror(e);
+    default: return tls_strerror(e);                    /* охоплює і TLS_E*, і (за замовчуванням там) NET_E* */
     }
 }

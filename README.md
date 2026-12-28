@@ -18,7 +18,8 @@ a TCP/IP network stack and a simple web browser.
 - A built-in interactive shell (type commands at the prompt after boot)
 - Graphical desktop (`gui`) with windows, mouse, files, notes and Ukrainian input
 - Ethernet (Intel e1000/e1000e, Realtek RTL8139) with ARP, IPv4, ICMP, UDP, DHCP, DNS and a TCP client
-- Prototype text web browser (HTTP only) in the desktop, and `web` / `get` in the shell
+- TLS 1.2 (ECDHE/X25519 + AES-128-GCM, RSA/ECDSA-P256/P384 certificates, ~24 embedded root CAs) — see below
+- Prototype text web browser (HTTP and HTTPS) in the desktop, and `web` / `get` in the shell
 - Prototype Wi-Fi client (802.11 + WPA2-PSK), currently only with a **simulated** radio — see below
 
 ## Requirements
@@ -117,8 +118,8 @@ and take the rest of the line as their argument.
 | `net static <ip> <mask> <gateway> <dns>` | set the address by hand |
 | `ping <host>` | check whether a host answers |
 | `dns <host>` | look up the IP address of a name |
-| `web <url>` | print a web page as text |
-| `get <url> <file>` | download a file (up to 64 KB) |
+| `web <url>` | print a web page as text (`http://` or `https://`) |
+| `get <url> <file>` | download a file (up to 64 KB, `http://` or `https://`) |
 | `wifi` | Wi-Fi state |
 | `wifi scan`, `wifi connect <name> [password]`, `wifi disconnect` | use a wireless network |
 | `wifi sim [off]` | turn the simulated radio and access points on or off |
@@ -133,15 +134,58 @@ or search words and press Enter. Arrows, PageUp/PageDown, Home/End, Space, the
 mouse wheel and the scrollbar scroll; F5 reloads; Backspace goes back.
 
 It is a prototype and shows text only: headings, lists, links, preformatted
-text, UTF-8 and windows-1251. Not supported yet:
+text, UTF-8 and windows-1251. Both `http://` and `https://` work. Search goes
+through [FrogFind](http://frogfind.com), a third-party service that sees the
+search terms (and, for `http://` pages opened via its reader fallback, the
+page itself — see the TLS section below for when that fallback is offered).
 
-- **HTTPS.** Only `http://` pages open directly. For an `https://` page the
-  browser offers a text version through [FrogFind](http://frogfind.com), a
-  third-party service that sees the address and the page. Search also uses it.
-- Images, CSS, JavaScript, forms, cookies and `#anchors`
-- Pages over 1 MB (the beginning is shown)
+Not supported yet: images, CSS, JavaScript, forms, cookies and `#anchors`, or
+pages over 1 MB (the beginning is shown).
 
-Everything travels unencrypted, so don't open anything private with it.
+## HTTPS / TLS (`tls.c`, `x509.c`, `roots.c`, `crypto.c`, `bignum.c`, `p256.c`, `x25519.c`, `rsa.c`, `asn1.c`)
+
+A TLS 1.2 client written from scratch for this kernel, used by the browser and
+by `web`/`get` in the shell. It is a prototype: it has been checked against
+real sites (see below) and against known-answer test vectors for every crypto
+primitive, but it has **not been security-reviewed**, so don't rely on it for
+anything sensitive.
+
+What it supports:
+
+- Key exchange: ECDHE with X25519 only (RFC 7748) — no RSA key exchange, no
+  P-256/P-384 ECDHE, no TLS 1.3
+- Cipher: AES-128-GCM only — no CBC, no ChaCha20, no AES-256
+- Certificates: RSA or ECDSA (P-256 or P-384) public keys, signed with
+  SHA-256 or SHA-384 (matching the real-world convention of SHA-256 with
+  P-256 and SHA-384 with P-384) — RSA-PSS and other curves are rejected
+- A chain of up to 6 certificates is validated up to one of about two dozen
+  embedded root CAs (`roots.c`): ISRG/Let's Encrypt (including its newer
+  "Root YR"/"Root YE" generation, fetched directly since it predates the
+  current Mozilla bundle), Amazon, DigiCert, GlobalSign, Sectigo/USERTrust,
+  Google Trust Services, Microsoft, SSL.com, GoDaddy and COMODO. An unknown
+  issuer just means that root isn't embedded, not necessarily something
+  suspicious. There is no revocation checking (no OCSP, no CRLs)
+- Hostname matching (including one leading `*.` wildcard) and certificate
+  expiry, using the real-time clock (`rtc.c`, CMOS) — if the clock looks
+  unset, expiry just isn't checked rather than failing every connection
+- A cross-signed root (an older root signing a newer one for backward
+  compatibility, e.g. ISRG Root X1 → Root YR, or GlobalSign → GTS Root R1) is
+  recognized directly from the embedded copy, without needing to validate the
+  older cross-sign itself — the same shortcut real browsers take
+
+Tested end to end (real handshake, real certificate chain, real page) against
+`example.com`, `www.debian.org`, `www.google.com`, `www.apple.com`,
+`www.amazon.com`, `www.microsoft.com` and `www.python.org`. A few sites behind
+some CDNs (Wikipedia and GitHub, both via Fastly, were the ones found) reject
+the handshake outright before sending anything back — most likely TLS
+fingerprinting aimed at blocking non-browser clients, not a protocol problem
+with this implementation; adding support for real HTTPS sites is not a
+closed-ended improvement, more coverage is possible with more effort.
+
+For an `https://` page this implementation can't open, the browser offers a
+text-only fallback through FrogFind — which fetches over its own (real)
+HTTPS, so in that case FrogFind, not just the target site, sees the address
+and the page content.
 
 ## Wi-Fi: what works and what doesn't
 
@@ -220,8 +264,14 @@ pci.c, nic.h             PCI scan, network driver interface
 e1000.c, rtl8139.c       Ethernet drivers
 net.c / net.h            network stack: ARP, IPv4, ICMP, UDP, DHCP, DNS, TCP
 wifi.c, wifi_sim.c       Wi-Fi client and the simulated access points
-crypto.c                 SHA-1, PBKDF2, AES, CCMP for WPA2
-http.c, html.c           HTTP client, HTML parser and text layout
+crypto.c                 SHA-1/256/384, HMAC, PBKDF2, AES (+GCM/CCM), TLS PRF
+bignum.c, x25519.c       big-integer math (RSA/ECDSA), X25519 (ECDHE)
+p256.c, rsa.c            ECDSA (P-256/P-384) and RSA (PKCS#1 v1.5) signature verification
+asn1.c, x509.c           DER parser and X.509 certificate chain validation
+roots.c, roots_data.h    embedded trusted root CA certificates
+rtc.c                    CMOS real-time clock (for certificate expiry checks)
+tls.c                    TLS 1.2 client: record layer, ECDHE handshake, AES-GCM
+http.c, html.c           HTTP/HTTPS client, HTML parser and text layout
 browser.c, netui.c       browser window, network window
 klib.c / klib.h          memcpy and small string helpers
 linker.ld                kernel linker script

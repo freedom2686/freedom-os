@@ -60,6 +60,63 @@ static void vectors(void) {
     CHECK(ccmp_seal(&a, 0xB5039776E70CULL, 0, f, 24, 20) == 60);
     CHECK(same(f + 24, "0ce70020769703b5 f3d0a2fe9a3dbf2342a643e43246e80c3c04d019 7845ce0b16f97623"));
     CHECK(ccmp_open(&a, f, 24, 60, &pn) == 20 && pn == 0xB5039776E70CULL && same(f + 24, "f8ba1a55d02f85ae967bb62fb6cda8eb7e78a050"));
+    struct sha256 s2;
+    sha256_init(&s2); sha256_add(&s2, "abc", 3); sha256_end(&s2, o);                                         /* FIPS 180-4 */
+    CHECK(same(o, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+    hmac_sha256((const uint8_t *)"Jefe", 4, (const uint8_t *)"what do ya want for nothing?", 28, o);          /* RFC 4231 */
+    CHECK(same(o, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"));
+    tls_prf((const uint8_t *)"\x9b\xbe\x43\x6b\xa9\x40\xf0\x17\xb1\x76\x52\x84\x9a\x71\xdb\x35", 16,
+            "test label", (const uint8_t *)"\xa0\xba\x9f\x93\x6c\xda\x31\x18\x27\xa6\xf7\x96\xff\xd5\x19\x8c", 16, o, 32);
+    CHECK(same(o, "e3f229ba727be17b8d122620557cd453c2aab21d07c3d495329b52d4e61edb5a"));                      /* P_hash, RFC 5246 §5 */
+    tls_prf((const uint8_t *)"\x9b\xbe\x43\x6b\xa9\x40\xf0\x17\xb1\x76\x52\x84\x9a\x71\xdb\x35", 16,
+            "test label", (const uint8_t *)"\xa0\xba\x9f\x93\x6c\xda\x31\x18\x27\xa6\xf7\x96\xff\xd5\x19\x8c", 16, o, 64);
+    CHECK(same(o, "e3f229ba727be17b8d122620557cd453c2aab21d07c3d495329b52d4e61edb5a6b301791e90d35c9c9a46b4e14baf9af0fa022f7077def17abfd3797c0564bab"));   /* другий блок: перевіряє ланцюжок A(i) */
+
+    /* GCM: вектори перераховано PyCryptodome (перші два - офіційні NIST test case 1/2) */
+    uint8_t iv[12], aad[32], pt[64], ct[64], tag[16];
+    memset(k, 0, 16); aes_key(&a, k); memset(iv, 0, 12);
+    gcm_seal(&a, iv, 0, 0, pt, 0, tag);                                 /* порожній відкритий текст */
+    CHECK(same(tag, "58e2fccefa7e3061367f1d57a4e7455a"));
+    memset(pt, 0, 16); aes_key(&a, k);
+    gcm_seal(&a, iv, 0, 0, pt, 16, tag);
+    CHECK(same(pt, "0388dace60b6a392f328c2b971b2fe78") && same(tag, "ab6e47d42cec13bdf53a67b21257bddf"));
+
+    hex("feffe9928665731c6d6a8f9467308308", k); aes_key(&a, k);
+    hex("cafebabefacedbaddecaf888", iv);
+    hex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39", pt);
+    memcpy(ct, pt, 60);
+    gcm_seal(&a, iv, 0, 0, ct, 60, tag);
+    CHECK(same(ct, "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091"));
+    CHECK(same(tag, "cc15abcc191161501aabab46b8fbac85"));
+    CHECK(gcm_open(&a, iv, 0, 0, ct, 60, tag) == 0 && !memcmp(ct, pt, 60));
+
+    hex("feedfacedeadbeeffeedfacedeadbeefabaddad2", aad);
+    memcpy(ct, pt, 60);
+    gcm_seal(&a, iv, aad, 20, ct, 60, tag);
+    CHECK(same(ct, "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091"));
+    CHECK(same(tag, "5bc94fbc3221a5db94fae95ae7121a47"));
+    CHECK(gcm_open(&a, iv, aad, 20, ct, 60, tag) == 0 && !memcmp(ct, pt, 60));
+    ct[0] ^= 1; CHECK(gcm_open(&a, iv, aad, 20, ct, 60, tag) != 0);       /* спотворений шифротекст: тег не збігається */
+    ct[0] ^= 1; tag[0] ^= 1; CHECK(gcm_open(&a, iv, aad, 20, ct, 60, tag) != 0);
+    ct[0] ^= 1; tag[0] ^= 1; aad[0] ^= 1; CHECK(gcm_open(&a, iv, aad, 20, ct, 60, tag) != 0); aad[0] ^= 1;
+
+    hex("1234567890abcdef1122334455667788", k); aes_key(&a, k);          /* довжина, що перетинає межу блока, і AAD */
+    hex("aabbccddeeff001122334455", iv);
+    hex("000000000000000100170303001d", aad);
+    hex("48656c6c6f2c20776f726c642120546869732069732061207465737420726563", pt);
+    memcpy(ct, pt, 32);
+    gcm_seal(&a, iv, aad, 14, ct, 32, tag);
+    CHECK(same(ct, "74ab5b667337e2b884ba47ec811ef6455039eb57b39f3a826f7765de7cfd06b5"));
+    CHECK(same(tag, "976dc24a5c0ba1f66dcb02c4842e07a8"));
+    CHECK(gcm_open(&a, iv, aad, 14, ct, 32, tag) == 0 && !memcmp(ct, pt, 32));
+    struct sha384 s3;
+    sha384_init(&s3); sha384_add(&s3, "abc", 3); sha384_end(&s3, o);
+    CHECK(same(o, "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"));
+    sha384_init(&s3); sha384_add(&s3, "", 0); sha384_end(&s3, o);
+    CHECK(same(o, "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"));
+    { static char million[1000000]; memset(million, 'a', sizeof million);        /* перетинає межу блока (128 байт) багато разів */
+      sha384_init(&s3); sha384_add(&s3, million, sizeof million); sha384_end(&s3, o);
+      CHECK(same(o, "9d0e1809716474cb086e834e310a4a1ced149e9c00f248527972cec5704c2a5b07b8b3dc38ecc4ebae97ddd87f3d8985")); }
     printf("crypto vectors ok\n");
 }
 

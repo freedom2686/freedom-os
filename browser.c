@@ -5,11 +5,12 @@
 #include "html.h"
 #include "http.h"
 #include "net.h"
+#include "tls.h"
 #include "klib.h"
 #include "mem.h"
 #include "sched.h"
 
-#define BAR_H 34
+#define BAR_H BROWSER_BAR_H
 #define STAT_H 20
 #define SB_W 14
 #define PAD 12
@@ -70,6 +71,13 @@ static const char *err_uk(int e) {
     case HTTP_EURL: return "Некоректна адреса.";
     case HTTP_EPROTO: return "Сервер надіслав незрозумілу відповідь.";
     case HTTP_EREDIR: return "Забагато переадресацій.";
+    case TLS_EALERT: return "Сервер відхилив захищене з'єднання (TLS).";
+    case TLS_EPROTO: return "Сервер надіслав незрозумілу відповідь TLS.";
+    case TLS_EUNTRUSTED: return "Сертифікат сайту не підписаний жодним відомим цьому браузеру коренем.";
+    case TLS_EHOSTNAME: return "Сертифікат сайту видано на іншу адресу.";
+    case TLS_EEXPIRED: return "Термін дії сертифіката сайту закінчився (або ще не почався).";
+    case TLS_ECIPHER: return "Сервер не підтримує жодного зі способів шифрування, які вміє цей браузер.";
+    case TLS_ECERT: return "Сертифікат сайту недійсний.";
     default: return "Помилка мережі.";
     }
 }
@@ -83,25 +91,25 @@ static struct page *home_page(char *o) {
     else ks_cat(o, "<b>Мережі немає.</b> Відкрийте «Мережа» в меню.", SMALL);
     ks_cat(o, "<p>Введіть адресу сайту або слова для пошуку і натисніть Enter."
               "<h3>Спробуйте</h3><ul>"
-              "<li><a href='http://example.com/'>example.com</a> - найпростіша сторінка"
+              "<li><a href='https://example.com/'>example.com</a> - найпростіша сторінка"
               "<li><a href='http://info.cern.ch/'>info.cern.ch</a> - перший вебсайт у світі"
+              "<li><a href='https://en.wikipedia.org/wiki/Operating_system'>Wikipedia: Operating system</a>"
               "<li><a href='http://frogfind.com/'>frogfind.com</a> - пошук для старих браузерів"
-              "<li><a href='http://frogfind.com/news'>frogfind.com/news</a> - новини"
               "</ul><h3>Що вміє прототип</h3><ul>"
               "<li>текст, заголовки, списки, посилання, UTF-8 і windows-1251"
-              "<li>лише http:// - захищених з'єднань (HTTPS), картинок, стилів, форм і JavaScript поки немає"
-              "</ul><p>Дані передаються <b>без шифрування</b>. Пошукові запити йдуть на сторонній сервіс FrogFind.", SMALL);
+              "<li>http:// і https:// (TLS 1.2, ECDHE+AES-GCM; корінь довіри - невеликий вбудований список)"
+              "<li>картинок, стилів, форм і JavaScript поки немає"
+              "</ul><p>Деякі сайти (особливо за великими CDN) можуть відмовляти в з'єднанні - цей браузер ще не "
+              "вміє в усе, що вміють справжні. Пошукові запити йдуть на сторонній сервіс FrogFind.", SMALL);
     return small_page(o);
 }
 static struct page *error_page(char *o, int e, const char *url) {
     ks_cpy(o, "<title>Помилка</title><h1>Не вдалося відкрити сторінку</h1><p>", SMALL);
-    if (e == HTTP_EHTTPS) {
-        ks_cat(o, "Сайт працює лише через HTTPS, а захищених з'єднань цей браузер ще не вміє.<p>", SMALL);
-        cat_esc(o, url);
+    ks_cat(o, err_uk(e), SMALL); ks_cat(o, "<p>", SMALL); cat_esc(o, url);
+    if (e == TLS_EUNTRUSTED || e == TLS_ECERT || e == TLS_EHOSTNAME) {
         ks_cat(o, "<p><a href='" READER, SMALL); cat_query(o, url, SMALL);
-        ks_cat(o, "'>Відкрити текстову версію через FrogFind</a><p>Увага: FrogFind - сторонній сервіс, він побачить цю адресу і вміст сторінки.", SMALL);
-    } else {
-        ks_cat(o, err_uk(e), SMALL); ks_cat(o, "<p>", SMALL); cat_esc(o, url);
+        ks_cat(o, "'>Спробувати відкрити текстову версію через FrogFind</a><p>Увага: FrogFind - сторонній сервіс, "
+                  "він побачить цю адресу і вміст сторінки. Через нього з'єднання з реальним сайтом уже не захищене цим браузером.", SMALL);
     }
     return small_page(o);
 }
@@ -227,7 +235,8 @@ static void scroll_to(int y) { int m = max_scroll(); scroll = y > m ? m : y; if 
 
 int browser_tick(void) {
     static uint32_t last_bytes, last_stage;
-    int dirty = 0;
+    static int last_loading;
+    int dirty = loading() != last_loading;
     if (ready) {
         uint32_t f = irq_save();
         struct page *old = page;
@@ -240,7 +249,7 @@ int browser_tick(void) {
         dirty = 1;
     }
     if (loading() && (prog.bytes != last_bytes || (uint32_t)prog.stage != last_stage)) dirty = 1;
-    last_bytes = prog.bytes; last_stage = (uint32_t)prog.stage;
+    last_bytes = prog.bytes; last_stage = (uint32_t)prog.stage; last_loading = loading();
     return dirty;
 }
 
@@ -334,7 +343,10 @@ void browser_draw(int cx, int cy, int cw, int ch) {
         if (st == 3) { ks_catu(s, prog.bytes / 1024, sizeof s); ks_cat(s, " КБ", sizeof s); }
     } else if (hover >= 0 && page) ks_cat(s, page->lpool + page->links[hover], sizeof s);
     else if (page && page->oom) ks_cat(s, "Сторінку показано не повністю", sizeof s);
-    else ks_cat(s, ks_ieqn(cur_url, "http:", 5) ? "Готово. З'єднання не захищене (HTTP)" : "Готово", sizeof s);
+    else if (page && ks_eq(page->title, "Помилка")) ks_cat(s, "Готово", sizeof s);    /* сторінка помилки - про (не)захищеність мовчимо */
+    else if (ks_ieqn(cur_url, "http:", 5)) ks_cat(s, "Готово. З'єднання не захищене (HTTP)", sizeof s);
+    else if (ks_ieqn(cur_url, "https:", 6)) ks_cat(s, "Готово. З'єднання захищене (TLS)", sizeof s);
+    else ks_cat(s, "Готово", sizeof s);
     gfx_clip(cx, sy, cw - 20, STAT_H);
     gfx_text(cx + 8, sy + 2, s, 0x444444, -1);
 }
@@ -342,6 +354,7 @@ void browser_draw(int cx, int cy, int cw, int ch) {
 /* ================= миша і клавіатура ================= */
 static int link_at(int x, int y) {                     /* координати вмісту вікна */
     if (!page || y < BAR_H || y >= BAR_H + view_h || x >= view_w) return -1;
+    if (lay_w != view_w) return -1;                    /* нову сторінку ще не малювали: розкладка від старої */
     int py = y - BAR_H + scroll - PAD, px = x - PAD;
     for (uint32_t i = 0; i < lay.n && lay.f[i].y <= py; i++) {
         const struct frag *q = &lay.f[i];
@@ -383,10 +396,12 @@ void browser_press(int x, int y) {
     int l = link_at(x, y);
     if (l >= 0) follow(l);
 }
-void browser_move(int x, int y, int down) {
+int browser_move(int x, int y, int down) {
+    int s0 = scroll, h0 = hover, d0 = sb_drag;
     if (sb_drag) sb_move(y);                 /* і коли кнопку вже відпущено: врахувати останню позицію */
     if (!down) sb_drag = 0;
     hover = sb_drag ? -1 : link_at(x, y);
+    return scroll != s0 || hover != h0 || sb_drag != d0;
 }
 void browser_wheel(int dz) { scroll_to(scroll + dz * 3 * LINE_H); }
 

@@ -13,6 +13,15 @@ tests/test_persist
 tests/test_crypto
 tests/test_web
 tests/test_net
+tests/test_gui
+tests/test_bignum
+tests/test_p256
+tests/test_rsa
+tests/test_x25519
+tests/test_asn1
+tests/test_x509
+tests/test_p384
+tests/test_roots
 
 # JetBrains IDE
 .idea/

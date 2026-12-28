@@ -2,7 +2,7 @@
 #define HTTP_H
 #include <stdint.h>
 #define URL_MAX 1024
-enum { HTTP_OK = 0, HTTP_EURL = -30, HTTP_EHTTPS = -31, HTTP_EPROTO = -32, HTTP_EREDIR = -33 };    /* інші коди - NET_E* */
+enum { HTTP_OK = 0, HTTP_EURL = -30, HTTP_EPROTO = -32, HTTP_EREDIR = -33 };    /* інші коди - з net.h чи tls.h */
 
 struct url { char host[128]; uint16_t port; int https; char path[URL_MAX]; };       /* path - разом із ?запитом, без #якоря */
 int  url_parse(const char *s, struct url *u);                      /* 0 = ok; без "://" вважаємо http */

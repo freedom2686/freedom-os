@@ -28,6 +28,14 @@ int tcp_recv(int c, void *b, uint32_t max, uint32_t t, volatile int *a) {
 void tcp_close(int c) { (void)c; }
 const char *net_strerror(int e) { (void)e; return "net"; }
 
+/* tls.c тут не лінкується (TLS-протокол перевіряється окремо у tests/test_tls_live.c) - для перевірки лише
+ * HTTP-логіки (переадресації, chunked, заголовки) https:// просто йде через той самий фальшивий сервер. */
+int tls_open(uint32_t ip, uint16_t p, const char *host, volatile int *a) { (void)host; return tcp_open(ip, p, a); }
+int tls_send(int c, const void *d, uint32_t n) { return tcp_send(c, d, n); }
+int tls_recv(int c, void *b, uint32_t max, uint32_t t, volatile int *a) { return tcp_recv(c, b, max, t, a); }
+void tls_close(int c) { tcp_close(c); }
+const char *tls_strerror(int e) { return net_strerror(e); }
+
 static void join(const char *b, const char *r, const char *want) {
     char o[URL_MAX];
     int e = url_join(b, r, o);
@@ -70,8 +78,12 @@ static void http(void) {
     nresp = 2;
     resp[0] = "HTTP/1.1 302 Found\r\nLocation: ../b?c\r\n\r\n"; resp[1] = "HTTP/1.1 200 OK\r\n\r\nok";
     CHECK(!get("http://h/x/y/z", &r) && !strcmp(r.url, "http://h/x/b?c") && r.len == 2); http_free(&r);
-    resp[0] = "HTTP/1.1 301 Moved\r\nLocation: https://h/\r\n\r\n";
-    CHECK(get("http://h/", &r) == HTTP_EHTTPS && !strcmp(r.url, "https://h/"));
+    /* https:// тепер працює, навіть через переадресацію з http:// (fetch() сам бере tls_open за u->https) */
+    nresp = 1; resp[0] = "HTTP/1.1 200 OK\r\n\r\nsecure";
+    CHECK(get("https://h/", &r) == 0 && !strcmp(r.url, "https://h/") && r.len == 6); http_free(&r);
+    nresp = 2;
+    resp[0] = "HTTP/1.1 301 Moved\r\nLocation: https://h/\r\n\r\n"; resp[1] = "HTTP/1.1 200 OK\r\n\r\nsecure";
+    CHECK(get("http://h/", &r) == 0 && !strcmp(r.url, "https://h/") && r.len == 6); http_free(&r);
     nresp = 12; for (int i = 0; i < 12; i++) resp[i] = "HTTP/1.1 302 Found\r\nLocation: /loop\r\n\r\n";
     CHECK(get("http://h/", &r) == HTTP_EREDIR);
     printf("http ok\n");

@@ -1,4 +1,4 @@
-/* Freedom OS 1.3: мережа (Ethernet, TCP/IP, прототип Wi-Fi) і браузер; 1.2: файли в GUI, захист /bin; 1.1: зміна розміру вікон; 1.0: стільниця (вікна, миша), кирилиця (UTF-8) і українська розкладка.
+/* Freedom OS 1.4: HTTPS (TLS 1.2, X.509); 1.3: мережа (Ethernet, TCP/IP, прототип Wi-Fi) і браузер; 1.2: файли в GUI, захист /bin; 1.1: зміна розміру вікон; 1.0: стільниця (вікна, миша), кирилиця (UTF-8) і українська розкладка.
  * Увага: текстовий режим VGA знає лише CP437, тому весь вивід англійською. */
 #include <stdint.h>
 #include <stddef.h>
@@ -1354,7 +1354,7 @@ static void run(const char *cmd) {
         __asm__ volatile("xor %%edx, %%edx\n mov $1, %%eax\n xor %%ecx, %%ecx\n div %%ecx"
                          : : : "eax", "ecx", "edx");
     } else if (!kstrcmp(cmd, "about")) {
-        puts("Freedom OS 1.3 - x86 teaching kernel (IRQ, paging, tasks, fs, ring 3, disk, GUI, network)\n");
+        puts("Freedom OS 1.4 - x86 teaching kernel (IRQ, paging, tasks, fs, ring 3, disk, GUI, network, TLS)\n");
     } else if (!kstrcmp(cmd, "reboot")) {
         autosync();
         reboot();
@@ -1386,10 +1386,10 @@ void kernel_main(uint32_t magic, struct mbinfo *mbi) {
     mem_init(magic, mbi);
     sched_init();
     bar_fill(0x1F);
-    bar_put(1, "Freedom OS 1.3", 0x1F);
+    bar_put(1, "Freedom OS 1.4", 0x1F);
     fs_init();
     __asm__ volatile("sti");
-    puts("Freedom OS 1.3 booted. Type help.\n\n");
+    puts("Freedom OS 1.4 booted. Type help.\n\n");
     storage_init();
     net_init();
     if (net_if(IF_ETH)) { puts("Network: "); puts(net_if(IF_ETH)->model); puts(" (see help net)\n\n"); }

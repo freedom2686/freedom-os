@@ -4,6 +4,8 @@
 /* Клавіші-команди, які клавіатура передає вікнам стільниці (не друковані символи) */
 enum { GK_UP = 1, GK_DOWN, GK_PGUP, GK_PGDN, GK_HOME, GK_END, GK_F5 };
 
+#define BROWSER_BAR_H 34                 /* висота панелі з адресним рядком */
+
 /* Вікно "Браузер" (одне на систему). Координати кліків - відносно вмісту вікна. */
 int  browser_open(void);                 /* 0 = ok, -1 = немає вільної задачі */
 void browser_draw(int cx, int cy, int cw, int ch);
