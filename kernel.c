@@ -1,4 +1,4 @@
-/* Freedom OS 1.1: + зміна розміру вікон; 1.0: графічна стільниця (вікна, миша), кирилиця (UTF-8) і українська розкладка.
+/* Freedom OS 1.2: файли в GUI, захист /bin; 1.1: зміна розміру вікон; 1.0: стільниця (вікна, миша), кирилиця (UTF-8) і українська розкладка.
  * Увага: текстовий режим VGA знає лише CP437, тому весь вивід англійською. */
 #include <stdint.h>
 #include <stddef.h>
@@ -273,9 +273,8 @@ static void kb_push(char c) {
     if (next != kb_tail) { kb_buf[kb_head] = c; kb_head = next; }
 }
 
-static void keyboard_irq(void) {
+static void keyboard_byte(uint8_t sc) {
     static int shift = 0, ctrl = 0, alt = 0;
-    uint8_t sc = inb(0x60);
     if (sc == 0x38) { alt = 1; if (shift && gui_active) kb_ua ^= 1; return; }       /* Alt+Shift: розкладка */
     if (sc == 0xB8) { alt = 0; return; }
     if (sc == 0x2A || sc == 0x36) { shift = 1; if (alt && gui_active) kb_ua ^= 1; return; }
@@ -298,6 +297,56 @@ static void keyboard_irq(void) {
     if (cp < 0x80) bytes[n++] = (uint8_t)cp;
     else { bytes[n++] = (uint8_t)(0xC0 | (cp >> 6)); bytes[n++] = (uint8_t)(0x80 | (cp & 0x3F)); }
     for (int k = 0; k < n; k++) { if (to_gui) gui_key_push(bytes[k]); else kb_push((char)bytes[k]); }
+}
+
+/* Клавіатура і миша ділять один контролер i8042 (порт 0x60). Читаємо ВСЕ, що в ньому є, і за прапором
+ * AUX (біт 5 регістра стану) визначаємо, чий це байт. Інакше байт миші міг би потрапити в обробник
+ * клавіатури як "скан-код" і натискання клавіші загубилось би. */
+void mouse_byte(uint8_t b);                      /* gui.c */
+static void i8042_service(void) {
+    for (int i = 0; i < 32; i++) {
+        uint8_t st = inb(0x64);
+        if (!(st & 1)) break;                    /* у вихідному буфері нічого немає */
+        uint8_t b = inb(0x60);
+        if (st & 0x20) mouse_byte(b); else keyboard_byte(b);
+    }
+}
+
+/* Увімкнення миші. ВАЖЛИВО: конфігурацію контролера задаємо явно, а не "читаємо-змінюємо-пишемо": у буфері
+ * міг лежати байт клавіатури (наприклад, відпускання Enter після команди gui), і ми записали б його як
+ * конфігурацію - це вимикало клавіатуру. Усе робимо з вимкненими перериваннями, чужі байти обробляємо. */
+static int i8042_wait_input(void) {
+    for (int i = 0; i < 200000; i++) if (!(inb(0x64) & 2)) return 0;
+    return -1;
+}
+static int mouse_command(uint8_t cmd) {
+    if (i8042_wait_input()) return -1;
+    outb(0x64, 0xD4);                            /* наступний байт - мишці */
+    if (i8042_wait_input()) return -1;
+    outb(0x60, cmd);
+    for (int i = 0; i < 200000; i++) {
+        uint8_t st = inb(0x64);
+        if (!(st & 1)) continue;
+        uint8_t b = inb(0x60);
+        if (st & 0x20) { if (b == 0xFA) return 0; }   /* ACK від миші */
+        else keyboard_byte(b);                        /* байт клавіатури: не губимо */
+    }
+    return -1;
+}
+void sys_mouse_enable(void) {
+    uint32_t f = irq_save();
+    for (int i = 0; i < 32 && (inb(0x64) & 1); i++) {     /* спершу обробити те, що вже лежить у буфері */
+        uint8_t st = inb(0x64), b = inb(0x60);
+        if (!(st & 0x20)) keyboard_byte(b);
+    }
+    if (!i8042_wait_input()) outb(0x64, 0xA8);            /* увімкнути порт миші */
+    if (!i8042_wait_input()) outb(0x64, 0x60);            /* записати конфігурацію: 0x47 = IRQ1 + IRQ12, трансляція set 1 */
+    if (!i8042_wait_input()) outb(0x60, 0x47);
+    mouse_command(0xF6);                                  /* параметри за замовчуванням */
+    mouse_command(0xF4);                                  /* почати передачу пакетів */
+    outb(0x21, (uint8_t)(inb(0x21) & ~0x04));             /* IRQ2 (каскад) і IRQ12 розмаскувати */
+    outb(0xA1, (uint8_t)(inb(0xA1) & ~0x10));
+    irq_restore(f);
 }
 
 static char getchar(void) {
@@ -370,6 +419,7 @@ static uint32_t syscall_handler(struct regs *r) {
         if (r->ecx != 0 && idx == FS_ENOENT) idx = fs_create(t->cwd, path, FS_FILE);
         const struct fs_node *n = idx >= 0 ? fs_get(idx) : 0;
         if (!n || n->type != FS_FILE) { r->eax = (uint32_t)-1; break; }
+        if (r->ecx != 0 && fs_is_protected(idx)) { r->eax = (uint32_t)-1; break; }   /* /bin лише для читання */
         if (r->ecx == 1) fs_write(idx, "", 0, 0);      /* режим "запис": очистити файл */
         t->fds[fd].node = idx; t->fds[fd].pos = 0; t->fds[fd].mode = (int)r->ecx;
         r->eax = (uint32_t)fd;
@@ -466,8 +516,7 @@ uint32_t interrupt_handler(struct regs *r) {
         for (;;) __asm__ volatile("cli; hlt");
     }
     uint32_t irq = r->int_no - 32;
-    if (irq == 1) keyboard_irq();
-    else if (irq == 12) mouse_irq();
+    if (irq == 1 || irq == 12) i8042_service();
     if (irq >= 8) outb(0xA0, 0x20);        /* EOI */
     outb(0x20, 0x20);
     uint32_t esp = (uint32_t)r;            /* стек, з якого продовжимо після iret */
@@ -639,6 +688,7 @@ static void cmd_kill(const char *arg) {
 
 /* ---------- файлова система ---------- */
 static int cwd = 0;
+int sys_shell_cwd(void) { return cwd; }          /* для стільниці: не видаляти каталог, у якому стоїть термінал */
 
 static void fs_err(int e) { puts("Error: "); puts(fs_strerror(e)); putc('\n'); }
 
@@ -830,7 +880,7 @@ static void cmd_run(const char *arg) {
 }
 
 #define PROG(n) extern const uint8_t prog_##n##_start[], prog_##n##_end[];
-PROG(hello) PROG(count) PROG(spin) PROG(evil) PROG(priv) PROG(cat) PROG(ls) PROG(notes) PROG(guess) PROG(badptr)
+PROG(hello) PROG(count) PROG(spin) PROG(evil) PROG(priv) PROG(cat) PROG(ls) PROG(notes) PROG(badptr)
 #define SEED_PROG(n) fs_write_path(0, "/bin/" #n, prog_##n##_start, \
                                    (uint32_t)(prog_##n##_end - prog_##n##_start), 0)
 
@@ -838,15 +888,34 @@ static void fs_seed(void) {
     fs_create(0, "/home", FS_DIR);
     fs_create(0, "/home/user", FS_DIR);
     fs_create(0, "/tmp", FS_DIR);
-    const char *t = "Welcome to Freedom OS!\nTry: hello, guess, notes a.txt, cat a.txt, ls /bin, help prog\n";
+    const char *t = "Welcome to Freedom OS!\nTry: hello, notes a.txt, cat a.txt, ls /bin, help prog\n";
     fs_write_path(0, "/readme.txt", t, (uint32_t)kstrlen(t), 0);
 }
 
 /* /bin завжди перезаписуємо програмами, вбудованими в ядро: після оновлення системи вони актуальні */
+static const char *bin_names[] = { "hello", "count", "spin", "evil", "priv", "cat", "ls", "notes", "badptr" };
+
 static void seed_bin(void) {
+    fs_set_privileged(1);                        /* /bin захищений для всіх, крім ядра */
     fs_create(0, "/bin", FS_DIR);
     SEED_PROG(hello); SEED_PROG(count); SEED_PROG(spin); SEED_PROG(evil); SEED_PROG(priv);
-    SEED_PROG(cat); SEED_PROG(ls); SEED_PROG(notes); SEED_PROG(guess); SEED_PROG(badptr);
+    SEED_PROG(cat); SEED_PROG(ls); SEED_PROG(notes); SEED_PROG(badptr);
+    int bin = fs_resolve(0, "/bin");             /* прибрати програми, яких у цій версії системи вже немає */
+    for (int i = 1; i < FS_MAX_NODES && bin > 0; i++) {
+        const struct fs_node *c = fs_get(i);
+        if (!c || c->parent != bin) continue;
+        int known = 0;
+        for (unsigned b = 0; b < sizeof bin_names / sizeof bin_names[0]; b++)
+            if (!kstrcmp(c->name, bin_names[b])) known = 1;
+        if (!known) {
+            char path[FS_PATH_MAX] = "/bin/";
+            int n = 5;
+            for (const char *q = c->name; *q && n < FS_PATH_MAX - 1; q++) path[n++] = *q;
+            path[n] = 0;
+            fs_remove_tree(0, path, 0);
+        }
+    }
+    fs_set_privileged(0);
 }
 
 static void storage_init(void) {
@@ -962,7 +1031,6 @@ static void run(const char *cmd) {
              "  cat <file>     show a file (open/read syscalls)\n"
              "  ls [dir]       list a directory\n"
              "  notes <file>   append typed lines to a file (empty line = save)\n"
-             "  guess          number guessing game (keyboard input)\n"
              "  count, spin    sleep/busy demos\n"
              "  evil, priv, badptr   try to break the kernel (it survives)\n"
              "Add '&' to run in background. Ctrl+C stops a foreground program.\n");
@@ -983,7 +1051,7 @@ static void run(const char *cmd) {
              "  cat <file>     show file\n"
              "  echo t > f     write text to file (>> appends)\n"
              "  cp <a> <b>     copy file\n"
-             "  rm <path>      remove file or empty dir\n"
+             "  rm [-r] <path> remove file/folder (-r: with contents)\n"
              "  tree           show all files\n"
              "  df             file system usage\n"
              "  disk           disk and storage status\n"
@@ -1010,8 +1078,13 @@ static void run(const char *cmd) {
     } else if (!kstrcmp(word, "cp")) {
         cmd_cp(arg);
     } else if (!kstrcmp(word, "rm")) {
-        if (!*arg) puts("Usage: rm <path>\n");
-        else { int r = fs_remove(cwd, arg, cwd); if (r < 0) fs_err(r); }
+        if (!*arg) puts("Usage: rm [-r] <path>\n");
+        else if (kstartswith(arg, "-r ")) {            /* -r: разом із вмістом */
+            const char *p = arg + 3;
+            while (*p == ' ') p++;
+            int r = *p ? fs_remove_tree(cwd, p, cwd) : FS_EINVAL;
+            if (r < 0) fs_err(r);
+        } else { int r = fs_remove(cwd, arg, cwd); if (r < 0) fs_err(r); }
     } else if (!kstrcmp(word, "tree")) {
         puts("/\n"); tree(0, 1);
     } else if (!kstrcmp(word, "df")) {
@@ -1060,7 +1133,7 @@ static void run(const char *cmd) {
         __asm__ volatile("xor %%edx, %%edx\n mov $1, %%eax\n xor %%ecx, %%ecx\n div %%ecx"
                          : : : "eax", "ecx", "edx");
     } else if (!kstrcmp(cmd, "about")) {
-        puts("Freedom OS 1.1 - x86 teaching kernel (IRQ, paging, tasks, fs, ring 3, disk, GUI)\n");
+        puts("Freedom OS 1.2 - x86 teaching kernel (IRQ, paging, tasks, fs, ring 3, disk, GUI)\n");
     } else if (!kstrcmp(cmd, "reboot")) {
         autosync();
         reboot();
@@ -1071,7 +1144,7 @@ static void run(const char *cmd) {
     } else {
         char a[130]; int bg;
         parse_args(arg, a, &bg);
-        int r = launch(word, a, bg, 0);                /* "cat file", "guess", "notes a.txt" ... */
+        int r = launch(word, a, bg, 0);                /* "cat file", "notes a.txt" ... */
         if (r == -1) { puts("Unknown command: "); puts(cmd); puts("\n(try help)\n"); }
         else if (r < 0) puts("Cannot start process\n");
     }
@@ -1092,10 +1165,10 @@ void kernel_main(uint32_t magic, struct mbinfo *mbi) {
     mem_init(magic, mbi);
     sched_init();
     bar_fill(0x1F);
-    bar_put(1, "Freedom OS 1.1", 0x1F);
+    bar_put(1, "Freedom OS 1.2", 0x1F);
     fs_init();
     __asm__ volatile("sti");
-    puts("Freedom OS 1.1 booted. Type help.\n\n");
+    puts("Freedom OS 1.2 booted. Type help.\n\n");
     storage_init();
     if (boot_fb_ok) cmd_gui();                   /* графічний режим від GRUB: стільниця одразу */
     char buf[128];

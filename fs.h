@@ -17,6 +17,7 @@
 #define FS_EINVAL    (-6)
 #define FS_ENOTEMPTY (-7)
 #define FS_EBUSY     (-8)
+#define FS_EPERM     (-9)   /* спроба змінити захищений каталог /bin */
 
 struct fs_node {
     char name[FS_NAME_MAX + 1];
@@ -33,6 +34,9 @@ int  fs_write(int idx, const void *data, uint32_t n, int append);
 int  fs_write_path(int cwd, const char *path, const void *data, uint32_t n, int append);
 int  fs_remove(int cwd, const char *path, int cwd_now);
 int  fs_copy(int cwd, const char *src, const char *dst);
+int  fs_remove_tree(int cwd, const char *path, int cwd_now);   /* видалити файл або каталог разом із вмістом */
+int  fs_is_protected(int idx);                         /* 1, якщо вузол - /bin або лежить усередині нього */
+void fs_set_privileged(int on);                        /* лише для ядра: вимикає захист (наповнення /bin при старті) */
 int  fs_path(int idx, char *buf, int n);               /* абсолютний шлях вузла */
 const struct fs_node *fs_get(int idx);                 /* 0, якщо вузол вільний */
 const char *fs_strerror(int e);

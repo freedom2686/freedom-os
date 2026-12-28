@@ -14,6 +14,7 @@
 extern int gui_active;
 extern uint32_t sys_ram_kb;
 void sys_reboot(void);                          /* kernel.c */
+int sys_shell_cwd(void);                        /* kernel.c: каталог терміналу (його не можна видаляти) */
 void sys_autosync(void);                        /* kernel.c: записати змінені файли на диск */
 
 static inline void outb(uint16_t p, uint8_t v) { __asm__ volatile("outb %0, %1" : : "a"(v), "Nd"(p)); }
@@ -48,34 +49,13 @@ static volatile int gui_dirty = 1;
 static int mouse_cycle = 0, mouse_ready = 0;
 static uint8_t mouse_pkt[3];
 
-static int kbc_wait_write(void) { for (int i = 0; i < 100000; i++) if (!(inb(0x64) & 2)) return 0; return -1; }
-static int kbc_wait_read(void)  { for (int i = 0; i < 100000; i++) if (inb(0x64) & 1) return 0; return -1; }
-static int mouse_send(uint8_t b) {
-    if (kbc_wait_write()) return -1;
-    outb(0x64, 0xD4);                           /* наступний байт - мишці */
-    if (kbc_wait_write()) return -1;
-    outb(0x60, b);
-    if (kbc_wait_read()) return -1;
-    return inb(0x60);
-}
+void sys_mouse_enable(void);                    /* kernel.c: безпечна ініціалізація i8042 і миші */
 static void mouse_init(void) {
     if (mouse_ready) return;
-    kbc_wait_write(); outb(0x64, 0xA8);         /* увімкнути другий порт (миша) */
-    kbc_wait_write(); outb(0x64, 0x20);         /* прочитати байт конфігурації */
-    kbc_wait_read();
-    uint8_t cfg = inb(0x60);
-    cfg |= 0x02; cfg &= (uint8_t)~0x20;         /* дозволити IRQ12, ввімкнути тактування миші */
-    kbc_wait_write(); outb(0x64, 0x60);
-    kbc_wait_write(); outb(0x60, cfg);
-    mouse_send(0xF6);                           /* параметри за замовчуванням */
-    mouse_send(0xF4);                           /* почати передачу пакетів */
-    while (inb(0x64) & 1) inb(0x60);
-    outb(0x21, (uint8_t)(inb(0x21) & ~0x04));   /* IRQ2 (каскад) і IRQ12 розмаскувати */
-    outb(0xA1, (uint8_t)(inb(0xA1) & ~0x10));
+    sys_mouse_enable();
     mouse_ready = 1;
 }
-void mouse_irq(void) {
-    uint8_t b = inb(0x60);
+void mouse_byte(uint8_t b) {                    /* викликається з i8042_service (kernel.c) */
     if (!gui_active) return;
     if (mouse_cycle == 0 && !(b & 0x08)) return;   /* перший байт пакета завжди має біт 3 - ресинхронізація */
     mouse_pkt[mouse_cycle++] = b;
@@ -137,7 +117,10 @@ struct win {
     uint32_t click_tick; int click_item;
     char path[FS_PATH_MAX];             /* блокнот: шлях до файлу */
     char text[4096]; int len;
-    char msg[40];
+    char msg[64];                       /* короткий статус під панеллю кнопок */
+    int msg_err;                        /* 1 - показати червоним */
+    int fmode, fdel, flen, fskip;       /* "Файли": 0 звичайний, 1 новий файл, 2 нова папка, 3 підтвердження видалення */
+    char finput[FS_NAME_MAX + 2];
     int maximized, minimized;           /* стан вікна */
     int rx, ry, rw, rh;                 /* розмір до розгортання */
     int minw, minh;                     /* мінімальний розмір */
@@ -197,9 +180,10 @@ static int win_open(int kind, const char *path) {
     w->used = 1; w->kind = kind; w->sel = -1; w->dir = 0;
     w->click_tick = 0; w->click_item = -1; w->len = 0; w->text[0] = 0; w->msg[0] = 0; w->path[0] = 0;
     w->maximized = 0; w->minimized = 0;
+    w->msg_err = 0; w->fmode = 0; w->fdel = 0; w->flen = 0; w->fskip = 0; w->finput[0] = 0;
     switch (kind) {
     case K_TERM:  w->x = 24 + off;  w->y = 14 + off;  w->w = TERM_W + 2; w->h = TERM_H + TITLE_H + 1; w->minw = 240; w->minh = 120; break;
-    case K_FILES: w->x = 110 + off; w->y = 50 + off;  w->w = 440; w->h = 380; w->minw = 300; w->minh = 180; break;
+    case K_FILES: w->x = 110 + off; w->y = 50 + off;  w->w = 440; w->h = 380; w->minw = 400; w->minh = 200; break;
     case K_NOTES: w->x = 150 + off; w->y = 80 + off;  w->w = 540; w->h = 380; w->minw = 320; w->minh = 180; break;
     default:      w->x = 330;       w->y = 130;       w->w = 390; w->h = 260; w->minw = 320; w->minh = 200; break;
     }
@@ -263,19 +247,54 @@ static void draw_terminal(struct win *w, int cx, int cy) {
     (void)w;
 }
 
+static void button(int x, int y, int w, int h, const char *t, uint32_t bg) {
+    gfx_rect(x, y, w, h, bg);
+    gfx_text(x + (w - gfx_text_w(t)) / 2, y + (h - 16) / 2, t, C_WHITE, -1);
+}
+
+#define LIST_Y 58                                   /* де в "Файлах" починається список */
+
 static void draw_files(struct win *w, int cx, int cy, int cw, int ch) {
+    const struct fs_node *dn = fs_get(w->dir);
+    if (w->dir != 0 && (!dn || dn->type != FS_DIR)) { w->dir = 0; w->sel = -1; w->fmode = 0; }   /* каталог зник */
+    int prot = fs_is_protected(w->dir);
     gfx_rect(cx, cy, cw, ch, 0xF4F4F4);
     gfx_rect(cx, cy, cw, 30, 0xDDDDDD);
-    gfx_rect(cx + 6, cy + 4, 86, 22, C_BTN);
-    gfx_text(cx + 14, cy + 7, "↑ Вгору", C_WHITE, -1);
-    char path[FS_PATH_MAX];
-    if (fs_path(w->dir, path, sizeof path) < 0) path[0] = 0;
-    gfx_text(cx + 104, cy + 7, path, 0x111111, -1);
+    gfx_rect(cx, cy + 30, cw, 26, 0xE9E9E9);
+    button(cx + 6, cy + 4, 86, 22, "↑ Вгору", C_BTN);
+    button(cx + 96, cy + 4, 92, 22, "Файл +", prot ? 0x9AA3B5 : 0x2E8B57);
+    button(cx + 192, cy + 4, 98, 22, "Папка +", prot ? 0x9AA3B5 : 0x2E8B57);
+    button(cx + 294, cy + 4, 96, 22, "Видалити", prot ? 0x9AA3B5 : 0xB5382F);
+    gfx_clip(cx, cy + 30, cw, 26);
+    if (w->fmode == 0) {
+        char path[FS_PATH_MAX];
+        if (fs_path(w->dir, path, sizeof path) < 0) path[0] = 0;
+        int tx = gfx_text(cx + 8, cy + 35, path, 0x111111, -1);
+        if (prot) gfx_text(tx + 12, cy + 35, "[лише читання]", 0xB36B00, -1);
+        if (w->msg[0]) gfx_text(cx + cw - 8 - gfx_text_w(w->msg), cy + 35, w->msg, w->msg_err ? 0xB5382F : 0x1B7F2B, -1);
+    } else {
+        button(cx + cw - 168, cy + 33, 74, 20, "Гаразд", 0x2E8B57);
+        button(cx + cw - 90, cy + 33, 84, 20, "Скасувати", C_BTN);
+        if (w->fmode == 3) {
+            const struct fs_node *t = fs_get(w->fdel);
+            char q[64]; q[0] = 0;
+            scat(scat(q, "Видалити «"), t ? t->name : "?");
+            scat(q, (t && t->type == FS_DIR) ? "» з вмістом?" : "»?");
+            gfx_text(cx + 8, cy + 35, q, 0x7A1A12, -1);
+        } else {
+            int lx = gfx_text(cx + 8, cy + 35, w->fmode == 1 ? "Ім'я файлу:" : "Ім'я папки:", 0x111111, -1) + 6;
+            gfx_rect(lx, cy + 33, cx + cw - 176 - lx, 20, C_WHITE);
+            gfx_frame(lx, cy + 33, cx + cw - 176 - lx, 20, 0x777777);
+            gfx_clip(lx + 1, cy + 33, cx + cw - 178 - lx, 20);
+            int ex = gfx_text(lx + 4, cy + 35, w->finput, 0x111111, -1);
+            if ((sched_now() / 50) & 1) gfx_rect(ex, cy + 49, 8, 2, 0x111111);
+        }
+    }
     int list[FS_MAX_NODES];
     int n = files_list(w->dir, list);
-    gfx_clip(cx, cy + 30, cw, ch - 30);
+    gfx_clip(cx, cy + LIST_Y - 2, cw, ch - LIST_Y + 2);
     for (int k = 0; k < n; k++) {
-        int y = cy + 34 + k * 18;
+        int y = cy + LIST_Y + k * 18;
         const struct fs_node *c = fs_get(list[k]);
         if (!c) continue;
         if (k == w->sel) gfx_rect(cx, y, cw, 18, C_BTN_ACT);
@@ -288,7 +307,7 @@ static void draw_files(struct win *w, int cx, int cy, int cw, int ch) {
             gfx_text(cx + cw - 12 - gfx_text_w(sz), y + 1, sz, fg, -1);
         }
     }
-    if (n == 0) gfx_text(cx + 12, cy + 40, "(порожньо)", 0x777777, -1);
+    if (n == 0) gfx_text(cx + 12, cy + LIST_Y + 6, "(порожньо)", 0x777777, -1);
 }
 
 /* Розкладка тексту по рядках вікна. Повертає номер останнього рядка; draw=1 - ще й малює (пропускаючи skip перших рядків) */
@@ -335,7 +354,7 @@ static void draw_about(int cx, int cy, int cw, int ch) {
     gfx_rect(cx, cy, cw, ch, 0xF4F4F4);
     char b[96], t[24];
     gfx_text_scaled(cx + 16, cy + 12, "Freedom OS", 0x2D6CDF, 2);
-    gfx_text(cx + 16, cy + 52, "Версія 1.1 · написана мовою C з нуля", 0x333333, -1);
+    gfx_text(cx + 16, cy + 52, "Версія 1.2 · написана мовою C з нуля", 0x333333, -1);
     b[0] = 0; u2s(sys_ram_kb / 1024, t); scat(scat(scat(b, "Пам'ять: "), t), " МБ");
     gfx_text(cx + 16, cy + 84, b, 0x111111, -1);
     b[0] = 0;
@@ -518,24 +537,95 @@ static void notes_key(struct win *w, uint8_t b) {
     w->text[w->len] = 0;
 }
 
+static const char *err_uk(int e) {
+    switch (e) {
+    case FS_ENOENT: return "Не знайдено";
+    case FS_EEXIST: return "Вже існує";
+    case FS_ENOTDIR: return "Це не папка";
+    case FS_EISDIR: return "Це папка";
+    case FS_ENOSPC: return "Немає місця";
+    case FS_EINVAL: return "Некоректне ім'я";
+    case FS_ENOTEMPTY: return "Папка не порожня";
+    case FS_EBUSY: return "Папка використовується";
+    case FS_EPERM: return "Тільки для читання (/bin)";
+    default: return "Помилка";
+    }
+}
+static void fmsg(struct win *w, const char *text, int err) {
+    w->msg[0] = 0; scat(w->msg, text); w->msg_err = err;
+}
+
+static void files_confirm(struct win *w) {                /* Enter / "Гаразд" */
+    if (w->fmode == 1 || w->fmode == 2) {
+        if (w->flen == 0) { fmsg(w, "Введіть ім'я", 1); return; }
+        int r = fs_create(w->dir, w->finput, w->fmode == 1 ? FS_FILE : FS_DIR);
+        if (r < 0) { fmsg(w, err_uk(r), 1); w->fmode = 0; return; }
+        char m[64]; m[0] = 0;
+        scat(scat(m, w->fmode == 1 ? "Створено файл: " : "Створено папку: "), w->finput);
+        fmsg(w, m, 0);
+        w->fmode = 0;
+        int list[FS_MAX_NODES];
+        int n = files_list(w->dir, list);
+        for (int k = 0; k < n; k++) if (list[k] == r) w->sel = k;       /* виділити щойно створене */
+    } else if (w->fmode == 3) {
+        char path[FS_PATH_MAX];
+        int r = fs_path(w->fdel, path, sizeof path) == 0 ? fs_remove_tree(0, path, sys_shell_cwd()) : FS_ENOENT;
+        w->fmode = 0; w->sel = -1;
+        if (r < 0) fmsg(w, err_uk(r), 1); else fmsg(w, "Видалено", 0);
+    }
+}
+
+static void files_key(struct win *w, uint8_t b) {
+    if (w->fmode == 0) return;
+    if (b == 27) { w->fmode = 0; return; }                 /* Esc */
+    if (b == '\n') { files_confirm(w); return; }
+    if (w->fmode == 3) return;
+    if (b == 0x08) {                                       /* Backspace: цілий символ UTF-8 */
+        if (w->flen > 0) { do { w->flen--; } while (w->flen > 0 && ((uint8_t)w->finput[w->flen] & 0xC0) == 0x80); }
+        w->finput[w->flen] = 0; w->fskip = 0;
+        return;
+    }
+    if (b < 32 || b == 127 || b == '/') return;            /* '/' в імені заборонено */
+    if ((b & 0xC0) == 0x80) {                              /* продовження символу */
+        if (w->fskip > 0) { w->fskip--; return; }
+    } else if (b >= 0xC0 && w->flen + 2 > FS_NAME_MAX) { w->fskip = 1; return; }   /* не вміщається цілий символ */
+    if (w->flen < FS_NAME_MAX) { w->finput[w->flen++] = (char)b; w->finput[w->flen] = 0; }
+}
+
+static void files_start_input(struct win *w, int mode) {
+    if (fs_is_protected(w->dir)) { fmsg(w, err_uk(FS_EPERM), 1); return; }
+    w->fmode = mode; w->flen = 0; w->fskip = 0; w->finput[0] = 0; w->msg[0] = 0;
+}
+
+static void files_start_delete(struct win *w, const int *list, int n) {
+    if (w->sel < 0 || w->sel >= n) { fmsg(w, "Спершу виберіть файл чи папку", 1); return; }
+    if (fs_is_protected(list[w->sel])) { fmsg(w, err_uk(FS_EPERM), 1); return; }
+    w->fmode = 3; w->fdel = list[w->sel]; w->msg[0] = 0;
+}
+
 static void content_click(int id, int x, int y) {
     struct win *w = &wins[id];
     int cx = w->x + 1, cy = w->y + TITLE_H, cw = w->w - 2;
     if (w->kind == K_FILES) {
-        if (inside(x, y, cx + 6, cy + 4, 86, 22)) {
-            if (w->dir != 0) { const struct fs_node *d = fs_get(w->dir); w->dir = d ? d->parent : 0; }
-            w->sel = -1;
-            return;
-        }
-        if (y < cy + 34 || x >= cx + cw) return;
-        int k = (y - (cy + 34)) / 18;
         int list[FS_MAX_NODES];
         int n = files_list(w->dir, list);
+        if (inside(x, y, cx + 6, cy + 4, 86, 22)) {                       /* вгору */
+            if (w->dir != 0) { const struct fs_node *d = fs_get(w->dir); w->dir = d ? d->parent : 0; }
+            w->sel = -1; w->fmode = 0; w->msg[0] = 0;
+            return;
+        }
+        if (inside(x, y, cx + 96, cy + 4, 92, 22)) { files_start_input(w, 1); return; }
+        if (inside(x, y, cx + 192, cy + 4, 98, 22)) { files_start_input(w, 2); return; }
+        if (inside(x, y, cx + 294, cy + 4, 96, 22)) { files_start_delete(w, list, n); return; }
+        if (w->fmode && inside(x, y, cx + cw - 168, cy + 33, 74, 20)) { files_confirm(w); return; }
+        if (w->fmode && inside(x, y, cx + cw - 90, cy + 33, 84, 20)) { w->fmode = 0; return; }
+        if (y < cy + LIST_Y || x >= cx + cw) return;
+        int k = (y - (cy + LIST_Y)) / 18;
         if (k >= n) { w->sel = -1; return; }
         uint32_t now = sched_now();
-        if (w->click_item == k && now - w->click_tick < 40) {      /* подвійний клік */
+        if (w->click_item == k && now - w->click_tick < 40) {              /* подвійний клік */
             const struct fs_node *c = fs_get(list[k]);
-            if (c && c->type == FS_DIR) { w->dir = list[k]; w->sel = -1; w->click_item = -1; }
+            if (c && c->type == FS_DIR) { w->dir = list[k]; w->sel = -1; w->click_item = -1; w->fmode = 0; w->msg[0] = 0; }
             else if (c) { char path[FS_PATH_MAX]; if (fs_path(list[k], path, sizeof path) == 0) win_open(K_NOTES, path); w->click_item = -1; }
         } else { w->sel = k; w->click_item = k; w->click_tick = now; }
     } else if (w->kind == K_NOTES) {
@@ -679,6 +769,7 @@ static void gui_task(void *arg) {
         while ((k = gk_pop()) >= 0) {
             int fid = focus_id();
             if (fid >= 0 && wins[fid].kind == K_NOTES) notes_key(&wins[fid], (uint8_t)k);
+            else if (fid >= 0 && wins[fid].kind == K_FILES) files_key(&wins[fid], (uint8_t)k);
             gui_dirty = 1;
         }
         int ck = rs_win >= 0 ? kind_from_edges(rs_edges) : (drag >= 0 ? CUR_ARROW : hover_kind(x, y));

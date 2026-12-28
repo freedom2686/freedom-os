@@ -95,7 +95,7 @@ and take the rest of the line as their argument.
 | `cat <file>` | print a file's contents |
 | `echo <text> > <file>` | write text to a file (`>>` appends instead of overwriting) |
 | `cp <src> <dst>` | copy a file |
-| `rm <path>` | remove a file or empty directory |
+| `rm [-r] <path>` | remove a file or folder (`-r`: folder together with its contents) |
 | `tree` | print the whole file system tree |
 | `df` | file system usage statistics |
 | `disk` | disk/storage status (model, size, whether it's formatted) |
@@ -113,7 +113,6 @@ shell. Add `&` to run in the background; `Ctrl+C` stops a foreground one.
 | `cat <file>` | reads and prints a file via the `open`/`read` syscalls |
 | `ls [dir]` | lists a directory via the `list` syscall |
 | `notes <file>` | appends typed lines to a file; an empty line saves and exits |
-| `guess` | a number-guessing game using keyboard input |
 | `count` | counts using `sleep`, as a scheduler demo |
 | `spin` | a busy-loop demo |
 | `evil`, `priv`, `badptr` | deliberately misbehaving programs (illegal instruction, privileged instruction, bad pointer) used to demonstrate that the kernel isolates and survives ring 3 faults |

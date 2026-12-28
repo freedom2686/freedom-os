@@ -80,6 +80,44 @@ int main(void) {
     CHECK(fs_remove(0, "/a/f.txt", 0) == 0 && fs_remove(0, "/a", 0) == 0);
     CHECK(fs_remove(0, "/big", 0) == 0 && fs_remove(0, "/copy.txt", 0) == 0);
 
+    /* захист /bin: ядро наповнює його, а звичайні операції відхиляються */
+    fs_set_privileged(1);
+    CHECK(fs_create(0, "/bin", FS_DIR) > 0);
+    CHECK(fs_write_path(0, "/bin/tool", "T", 1, 0) == 0);
+    CHECK(fs_create(0, "/bin/sub", FS_DIR) > 0);
+    fs_set_privileged(0);
+    CHECK(fs_is_protected(fs_resolve(0, "/bin")) && fs_is_protected(fs_resolve(0, "/bin/tool")));
+    CHECK(fs_remove(0, "/bin/tool", 0) == FS_EPERM);
+    CHECK(fs_remove(0, "/bin", 0) == FS_EPERM);
+    CHECK(fs_remove_tree(0, "/bin", 0) == FS_EPERM);
+    CHECK(fs_remove_tree(0, "/bin/sub", 0) == FS_EPERM);
+    CHECK(fs_write_path(0, "/bin/tool", "X", 1, 0) == FS_EPERM);
+    CHECK(fs_write_path(0, "/bin/tool", "X", 1, 1) == FS_EPERM);
+    CHECK(fs_create(0, "/bin/new", FS_FILE) == FS_EPERM);
+    CHECK(fs_create(0, "/bin/sub/deep", FS_FILE) == FS_EPERM);
+    CHECK(fs_write(fs_resolve(0, "/bin/tool"), "", 0, 0) == FS_EPERM);          /* усікання теж заборонене */
+    CHECK(fs_write_path(0, "/own.txt", "mine", 4, 0) == 0);
+    CHECK(fs_copy(0, "/own.txt", "/bin") == FS_EPERM);
+    CHECK(fs_copy(0, "/own.txt", "/bin/tool") == FS_EPERM);
+    CHECK(fs_copy(0, "/own.txt", "/bin/copy") == FS_EPERM);
+    CHECK(fs_copy(0, "/bin/tool", "/tool_copy") == 0);                           /* читати й копіювати З /bin можна */
+    CHECK(fs_get(fs_resolve(0, "/bin/tool"))->size == 1);                        /* файл не змінився */
+    CHECK(fs_remove(0, "/tool_copy", 0) == 0 && fs_remove(0, "/own.txt", 0) == 0);
+    fs_set_privileged(1);                                                        /* ядро може і оновлювати, і чистити */
+    CHECK(fs_write_path(0, "/bin/tool", "NEW", 3, 0) == 0);
+    CHECK(fs_remove(0, "/bin/tool", 0) == 0 && fs_remove(0, "/bin/sub", 0) == 0 && fs_remove(0, "/bin", 0) == 0);
+    fs_set_privileged(0);
+
+    /* рекурсивне видалення */
+    CHECK(fs_create(0, "/t", FS_DIR) > 0 && fs_create(0, "/t/a", FS_DIR) > 0 && fs_create(0, "/t/a/b", FS_DIR) > 0);
+    CHECK(fs_write_path(0, "/t/a/b/f.txt", "deep", 4, 0) == 0 && fs_write_path(0, "/t/x.txt", "x", 1, 0) == 0);
+    CHECK(fs_remove(0, "/t", 0) == FS_ENOTEMPTY);
+    CHECK(fs_remove_tree(0, "/t/a/b", fs_resolve(0, "/t/a/b")) == FS_EBUSY);      /* поточний каталог захищений */
+    CHECK(fs_remove_tree(0, "/t", fs_resolve(0, "/t/a/b")) == FS_EBUSY);          /* і його предки */
+    CHECK(fs_remove_tree(0, "/t", 0) == 0);
+    CHECK(fs_resolve(0, "/t") == FS_ENOENT && fs_resolve(0, "/t/a/b/f.txt") == FS_ENOENT);
+    CHECK(fs_remove_tree(0, "/", 0) == FS_EINVAL);
+
     heap_get_stats(&h1);
     CHECK(h1.blocks == 1 && h1.free_bytes == h0.free_bytes && h1.used_bytes == 0);  /* без витоків */
     printf("fs ok\n");

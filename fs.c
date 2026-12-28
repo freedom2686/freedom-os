@@ -4,13 +4,27 @@
 #include "mem.h"
 
 static struct fs_node nodes[FS_MAX_NODES];
-static uint32_t gen = 0;                 /* лічильник змін для автозбереження */
+static uint32_t gen = 0;
+static int priv = 0;                     /* 1 - ядро наповнює /bin, захист вимкнено */                 /* лічильник змін для автозбереження */
 
 static int streq(const char *a, const char *b) {
     while (*a && *a == *b) { a++; b++; }
     return *a == *b;
 }
 static int slen(const char *s) { int n = 0; while (s[n]) n++; return n; }
+/* /bin захищений: його не можна ні змінити, ні видалити, ні створити в ньому файл
+ * (звичайна операція від імені користувача, програми чи вікна). Перевірка - тут, у файловій системі,
+ * тож обійти її не можна ні з терміналу, ні зі стільниці, ні з програми. */
+static int streq(const char *a, const char *b);
+static int is_protected_i(int idx) {
+    if (idx <= 0 || idx >= FS_MAX_NODES || !nodes[idx].type) return 0;
+    int a = idx, guard = 0;
+    while (nodes[a].parent != 0 && guard++ < FS_MAX_NODES) a = nodes[a].parent;    /* піднімаємось до верхнього рівня */
+    return nodes[a].type == FS_DIR && streq(nodes[a].name, "bin");
+}
+int fs_is_protected(int idx) { return is_protected_i(idx); }
+void fs_set_privileged(int on) { priv = on; }
+
 static int is_dir(int i) { return i >= 0 && i < FS_MAX_NODES && nodes[i].type == FS_DIR; }
 
 void fs_init(void) {
@@ -108,6 +122,7 @@ static int create_impl(int cwd, const char *path, int type) {
     int par; char name[FS_NAME_MAX + 1];
     int r = resolve_parent(cwd, path, &par, name);
     if (r < 0) return r;
+    if (!priv && is_protected_i(par)) return FS_EPERM;
     if (find_child(par, name) >= 0) return FS_EEXIST;
     return create_in(par, name, type);
 }
@@ -116,6 +131,7 @@ static int write_impl(int idx, const void *data, uint32_t n, int append) {
     if (idx < 0 || idx >= FS_MAX_NODES || !nodes[idx].type) return FS_ENOENT;
     struct fs_node *f = &nodes[idx];
     if (f->type != FS_FILE) return FS_EISDIR;
+    if (!priv && is_protected_i(idx)) return FS_EPERM;
     uint32_t base = append ? f->size : 0;
     uint32_t need = base + n;
     if (need > FS_MAX_FILE) return FS_ENOSPC;
@@ -146,6 +162,7 @@ static int remove_impl(int cwd, const char *path, int cwd_now) {
     int idx = fs_resolve(cwd, path);
     if (idx < 0) return idx;
     if (idx == 0) return FS_EINVAL;
+    if (!priv && is_protected_i(idx)) return FS_EPERM;
     for (int a = cwd_now;; a = nodes[a].parent) {       /* не видаляти поточний каталог і його предків */
         if (a == idx) return FS_EBUSY;
         if (a == 0) break;
@@ -164,6 +181,7 @@ static int copy_impl(int cwd, const char *src, const char *dst) {
     if (s < 0) return s;
     if (nodes[s].type != FS_FILE) return FS_EISDIR;
     int d = fs_resolve(cwd, dst), t;
+    if (d >= 0 && !priv && is_protected_i(d)) return FS_EPERM;     /* копіювати в /bin не можна */
     if (d >= 0 && nodes[d].type == FS_DIR) {            /* копіювати всередину каталогу */
         t = find_child(d, nodes[s].name);
         if (t < 0) t = create_in(d, nodes[s].name, FS_FILE);
@@ -201,8 +219,30 @@ const char *fs_strerror(int e) {
     case FS_EINVAL: return "Invalid argument";
     case FS_ENOTEMPTY: return "Directory not empty";
     case FS_EBUSY: return "Directory in use (cd out first)";
+    case FS_EPERM: return "Permission denied (/bin is read-only)";
     default: return "Unknown error";
     }
+}
+
+static void remove_rec(int idx) {                 /* без перевірок: їх робить remove_tree_impl */
+    if (nodes[idx].type == FS_DIR)
+        for (int i = 1; i < FS_MAX_NODES; i++)
+            if (nodes[i].type && nodes[i].parent == idx && i != idx) remove_rec(i);
+    if (nodes[idx].data) kfree(nodes[idx].data);
+    nodes[idx].data = 0; nodes[idx].size = nodes[idx].cap = 0; nodes[idx].type = 0;
+}
+
+static int remove_tree_impl(int cwd, const char *path, int cwd_now) {
+    int idx = resolve_impl(cwd, path);
+    if (idx < 0) return idx;
+    if (idx == 0) return FS_EINVAL;
+    if (!priv && is_protected_i(idx)) return FS_EPERM;
+    for (int a = cwd_now;; a = nodes[a].parent) {         /* не видаляти поточний каталог і його предків */
+        if (a == idx) return FS_EBUSY;
+        if (a == 0) break;
+    }
+    remove_rec(idx);
+    return 0;
 }
 
 /* ---- публічний API: файлова система доступна і шеллу, і системним викликам процесів,
@@ -318,4 +358,7 @@ int fs_restore(const uint8_t *b, uint32_t len) {
     }
     irq_restore(f);
     return 0;
+}
+int fs_remove_tree(int cwd, const char *path, int cwd_now) {
+    uint32_t f = irq_save(); int r = remove_tree_impl(cwd, path, cwd_now); if (r >= 0) gen++; irq_restore(f); return r;
 }

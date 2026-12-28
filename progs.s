@@ -40,11 +40,6 @@ prog_ls_end:
 prog_notes_start:
     .incbin "user/notes.bin"
 prog_notes_end:
-.global prog_guess_start
-.global prog_guess_end
-prog_guess_start:
-    .incbin "user/guess.bin"
-prog_guess_end:
 .global prog_badptr_start
 .global prog_badptr_end
 prog_badptr_start:

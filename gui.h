@@ -5,7 +5,7 @@
 enum { GUI_OK = 0, GUI_EALREADY = -10, GUI_ETASK = -11 };
 int  gui_start(const struct fbinfo *fb);     /* запустити стільницю (0 = ok) */
 const char *gui_strerror(int e);
-void mouse_irq(void);                        /* IRQ12 */
+void mouse_byte(uint8_t b);                  /* байт від миші (контролер i8042) */
 void gui_key_push(uint8_t b);                /* клавіша для вікна, що не є терміналом */
 int  gui_focus_terminal(void);               /* 1, якщо клавіатура належить терміналу */
 void gui_panic_render(void);                 /* показати консоль на весь екран при паніці ядра */
