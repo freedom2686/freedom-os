@@ -9,6 +9,7 @@ void gfx_exit(void);                       /* повернутись у текс
 int  gfx_can_exit(void);
 int  gfx_w(void);
 int  gfx_h(void);
+void gfx_bounds(int x, int y, int w, int h);   /* межі кадру: поза ними не малює ніхто, навіть після gfx_noclip */
 void gfx_clip(int x, int y, int w, int h);
 void gfx_noclip(void);
 void gfx_rect(int x, int y, int w, int h, uint32_t c);
@@ -18,5 +19,8 @@ void gfx_glyph(int x, int y, uint32_t cp, uint32_t fg, int64_t bg);   /* bg < 0 
 int  gfx_text(int x, int y, const char *utf8, uint32_t fg, int64_t bg);  /* повертає x після тексту */
 int  gfx_text_w(const char *utf8);
 void gfx_text_scaled(int x, int y, const char *utf8, uint32_t fg, int scale);
+void gfx_save(int x, int y, int w, int h, uint32_t *buf);           /* запам'ятати пікселі заднього буфера (buf: w*h) ... */
+void gfx_restore(int x, int y, int w, int h, const uint32_t *buf);  /* ... і повернути їх на місце */
 void gfx_present(void);                    /* показати задній буфер на екрані */
+void gfx_present_rect(int x, int y, int w, int h);                  /* показати лише частину */
 #endif

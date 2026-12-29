@@ -10,6 +10,7 @@ static struct task tasks[MAX_TASKS];
 static int cur = 0;
 volatile int sched_shell_idle = 0;
 static uint32_t now = 0;
+static int urgent_id = -1;            /* задача, яку розбудила термінова подія: піде поза чергою */
 static uint32_t kernel_cr3 = 0, active_cr3 = 0;
 
 /* ---------- статус-бар ---------- */
@@ -90,6 +91,8 @@ static uint32_t pick_next(uint32_t cur_esp, int tick) {
         next = i;
         break;
     }
+    if (urgent_id >= 0 && tasks[urgent_id].state == T_READY) next = urgent_id;
+    urgent_id = -1;
     if (next >= 0) cur = next;
     struct task *t = &tasks[cur];
     if (t->is_user) tss_set_esp0(t->kstack_top);      /* куди CPU переключиться при перериванні з ring 3 */
@@ -109,7 +112,18 @@ uint32_t sched_exit_current(uint32_t esp) {
     return pick_next(esp, 0);
 }
 
+void sched_wake(int id, int urgent) {
+    if (id < 1 || id >= MAX_TASKS) return;
+    uint32_t f = irq_save();
+    if (tasks[id].state == T_SLEEPING) tasks[id].state = T_READY;
+    else tasks[id].wake_pending = 1;
+    if (urgent && id != cur) urgent_id = id;
+    irq_restore(f);
+}
+uint32_t sched_irq_exit(uint32_t esp) { return urgent_id >= 0 ? pick_next(esp, 0) : esp; }
+
 uint32_t sched_sleep_current(uint32_t esp, uint32_t ticks) {
+    if (tasks[cur].wake_pending) { tasks[cur].wake_pending = 0; return esp; }
     tasks[cur].wake = now + ticks;
     tasks[cur].state = T_SLEEPING;
     return pick_next(esp, 0);
@@ -164,7 +178,7 @@ int task_create(const char *name, void (*fn)(void *), void *arg) {
     r->eflags = 0x202;                                /* IF=1: задача сама витісняється таймером */
 
     struct task *t = &tasks[id];
-    t->stack = stack; t->esp = (uint32_t)r; t->wake = 0; t->runtime = 0;
+    t->stack = stack; t->esp = (uint32_t)r; t->wake = 0; t->wake_pending = 0; t->runtime = 0;
     t->kstack_top = (uint32_t)(stack + STACK_SIZE);
     t->cr3 = 0; t->is_user = 0;
     init_fds(t);
@@ -234,7 +248,7 @@ int task_create_user(const char *name, const uint8_t *img, uint32_t size, int cw
 
     f = irq_save();
     struct task *t = &tasks[id];
-    t->stack = kstack; t->esp = (uint32_t)u; t->wake = 0; t->runtime = 0;
+    t->stack = kstack; t->esp = (uint32_t)u; t->wake = 0; t->wake_pending = 0; t->runtime = 0;
     t->kstack_top = (uint32_t)(kstack + STACK_SIZE);
     t->cr3 = dir; t->is_user = 1;
     init_fds(t);

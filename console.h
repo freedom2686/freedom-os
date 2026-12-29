@@ -8,7 +8,7 @@
 struct cell { uint16_t cp; uint8_t attr; };
 const struct cell *con_cell(int x, int y);
 void con_cursor(int *x, int *y);
-int  con_take_dirty(void);                              /* 1, якщо екран змінився з останнього виклику */
+uint32_t con_take_dirty(void);                          /* біт y = рядок y змінився з останнього виклику */
 void con_set(int x, int y, uint32_t cp, uint8_t attr);
 void con_repaint_text(void);                            /* перемалювати VGA-текст із буфера */
 #endif

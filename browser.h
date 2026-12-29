@@ -10,7 +10,7 @@ enum { GK_UP = 1, GK_DOWN, GK_PGUP, GK_PGDN, GK_HOME, GK_END, GK_F5 };
 int  browser_open(void);                 /* 0 = ok, -1 = немає вільної задачі */
 void browser_draw(int cx, int cy, int cw, int ch);
 void browser_press(int x, int y);        /* натиснуто ліву кнопку */
-void browser_move(int x, int y, int down);   /* рух миші: підсвітка посилань, смуга прокрутки */
+int  browser_move(int x, int y, int down);   /* рух миші: підсвітка посилань, смуга прокрутки; 1 = треба перемалювати */
 void browser_key(uint8_t b);
 void browser_wheel(int dz);
 int  browser_tick(void);                 /* 1 = треба перемалювати */

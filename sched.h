@@ -13,7 +13,7 @@ struct regs {
 /* Якщо перервано код ring 3, CPU додатково кладе ESP і SS користувача. */
 struct uregs { struct regs r; uint32_t useresp, ss; };
 
-#define MAX_TASKS  10         /* задача 0 = шелл, 1..9 = робочі (net, gui, browser і програми) */
+#define MAX_TASKS  11         /* задача 0 = шелл, 1..10 = робочі (net, gui, autosave, browser і програми) */
 #define STACK_SIZE 8192
 enum { T_UNUSED = 0, T_READY, T_SLEEPING, T_ZOMBIE, T_NEW, T_WAITKEY };
 
@@ -34,6 +34,7 @@ struct task {
     int is_user;
     volatile int state;
     uint32_t wake;            /* коли прокинутись (у тіках) */
+    int wake_pending;         /* розбудили ще до сну: наступний sleep повернеться одразу */
     uint32_t runtime;         /* скільки тіків таймера задача була активною */
     int cwd;                  /* поточний каталог процесу */
     struct fdesc fds[MAX_FDS];
@@ -45,7 +46,7 @@ uint32_t schedule(uint32_t cur_esp);                 /* викликається
 int  task_create(const char *name, void (*fn)(void *), void *arg);
 int  task_create_user(const char *name, const uint8_t *image, uint32_t size, int cwd, const char *args);
 int  task_current(void);
-void task_sleep(uint32_t ticks);
+void task_sleep(uint32_t ticks);                      /* може закінчитись раніше: див. sched_wake */
 int  task_kill(int id);
 void task_reap(void);                                 /* звільнити стеки й адресні простори завершених */
 const struct task *task_get(int id);
@@ -60,6 +61,8 @@ uint32_t sched_wait_key(uint32_t esp);               /* заблокувати �
 int  sched_deliver_key(char c);                       /* віддати клавішу процесу, що чекає (1 = віддано) */
 struct task *sched_cur_task(void);
 uint32_t sched_now(void);
+void sched_wake(int id, int urgent);                  /* перервати task_sleep; urgent = дати задачі процесор поза чергою */
+uint32_t sched_irq_exit(uint32_t esp);                /* кінець апаратного переривання: перейти до термінової задачі, якщо є */
 extern volatile int sched_shell_idle;                 /* 1 = шелл лише чекає на клавішу: не віддавати йому кванти, поки є робота */
 
 void tss_set_esp0(uint32_t esp0);                     /* реалізовано в kernel.c */

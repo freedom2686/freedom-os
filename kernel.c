@@ -52,10 +52,12 @@ static int kstartswith(const char *s, const char *p) {
  * (де є лише латиниця), у графічному - малюється вікном "Термінал" (там працює й кирилиця).
  * Вхідні байти розбираються як UTF-8. */
 static struct cell shadow[VGA_H][VGA_W];
-static volatile int con_dirty = 1;
+static uint32_t con_dirty = (1u << VGA_H) - 1;  /* біт на рядок; пишуть і задачі, і переривання, тому лише атомарно */
 int gui_active = 0;                             /* 1 - увімкнено графічну стільницю */
 static uint32_t u8cp = 0;
 static int u8need = 0;
+
+static void con_mark(uint32_t rows) { __atomic_fetch_or(&con_dirty, rows, __ATOMIC_RELAXED); }
 
 static void update_cursor(void) {
     if (gui_active) return;
@@ -69,12 +71,12 @@ static void vga_put(int x, int y, uint32_t cp, uint8_t attr) {
 void con_set(int x, int y, uint32_t cp, uint8_t attr) {
     if (x < 0 || x >= VGA_W || y < 0 || y >= VGA_H) return;
     shadow[y][x].cp = (uint16_t)cp; shadow[y][x].attr = attr;
-    con_dirty = 1;
+    con_mark(1u << y);
     if (!gui_active) vga_put(x, y, cp, attr);
 }
 const struct cell *con_cell(int x, int y) { return &shadow[y][x]; }
 void con_cursor(int *x, int *y) { *x = (int)col; *y = (int)row; }
-int con_take_dirty(void) { int d = con_dirty; con_dirty = 0; return d; }
+uint32_t con_take_dirty(void) { return __atomic_exchange_n(&con_dirty, 0, __ATOMIC_RELAXED); }
 void con_repaint_text(void) {
     for (int y = 0; y < VGA_H; y++)
         for (int x = 0; x < VGA_W; x++) vga_put(x, y, shadow[y][x].cp ? shadow[y][x].cp : ' ', shadow[y][x].attr);
@@ -88,7 +90,7 @@ static void scroll(void) {
         }
     for (size_t x = 0; x < VGA_W; x++) { shadow[VGA_H - 1][x].cp = ' '; shadow[VGA_H - 1][x].attr = color; }
     row = VGA_H - 1;
-    con_dirty = 1;
+    con_mark((1u << VGA_H) - 1);
     if (!gui_active)
         for (int y = 1; y < VGA_H; y++)
             for (int x = 0; x < VGA_W; x++) vga_put(x, y, shadow[y][x].cp, shadow[y][x].attr);
@@ -107,6 +109,7 @@ static void putc_unlocked(char ch) {
     else if ((b & 0xF0) == 0xE0) { u8cp = b & 0x0F; u8need = 2; return; }
     else if ((b & 0xF8) == 0xF0) { u8cp = b & 0x07; u8need = 3; return; }
     else cp = '?';
+    con_mark(1u << row);                         /* рядок, з якого йде курсор */
     if (cp == '\n') { col = 0; row++; }
     else if (cp == '\b') {
         if (col > 0) { col--; con_set((int)col, (int)row, ' ', color); }
@@ -116,7 +119,7 @@ static void putc_unlocked(char ch) {
     }
     if (row >= VGA_H) scroll();
     update_cursor();
-    con_dirty = 1;
+    con_mark(1u << row);
 }
 static void putc(char c) { uint32_t f = irq_save(); putc_unlocked(c); irq_restore(f); }
 static void puts(const char *s) {            /* рядок виводиться атомарно */
@@ -559,6 +562,7 @@ uint32_t interrupt_handler(struct regs *r) {
     outb(0x20, 0x20);
     uint32_t esp = (uint32_t)r;            /* стек, з якого продовжимо після iret */
     if (irq == 0) { ticks++; esp = schedule(esp); }   /* тут відбувається перемикання задач */
+    else esp = sched_irq_exit(esp);        /* миша чи клавіатура розбудила стільницю: не чекати тіка */
     return esp;
 }
 
@@ -719,8 +723,16 @@ static void cmd_spawn(const char *arg) {
     else { puts("Started task #"); put_dec((uint32_t)id); puts(" ("); puts(arg); puts(")\n"); }
 }
 
+static volatile int sync_busy = 0, sync_owner = -1;     /* замок запису на диск і задача, яка його тримає */
+
 static void cmd_kill(const char *arg) {
-    if (task_kill((int)parse_uint(arg)) == 0) puts("Task killed\n");
+    int id = (int)parse_uint(arg);
+    uint32_t f = irq_save();
+    int busy = sync_owner > 0 && id == sync_owner;  /* інакше замок диска лишився б зайнятим назавжди */
+    int r = busy ? -1 : task_kill(id);
+    irq_restore(f);
+    if (busy) puts("This task is writing to the disk, try again\n");
+    else if (r == 0) puts("Task killed\n");
     else puts("Usage: kill <id>  (see ps; shell #0 can't be killed)\n");
 }
 
@@ -747,15 +759,14 @@ static int ata_wr(uint32_t lba, uint32_t n, const void *b) { return ata_write(lb
 static struct blockdev ata_bd = { 0, ata_rd, ata_wr };
 
 /* Запис на диск можуть ініціювати і шелл, і стільниця: тримаємо простий замок, щоб не писали одночасно */
-static volatile int sync_busy = 0;
 static int sync_lock(void) {
     uint32_t f = irq_save();
     int ok = !sync_busy;
-    if (ok) sync_busy = 1;
+    if (ok) { sync_busy = 1; sync_owner = task_current(); }
     irq_restore(f);
     return ok;
 }
-static void sync_unlock(void) { sync_busy = 0; }
+static void sync_unlock(void) { sync_owner = -1; sync_busy = 0; }
 
 static void autosync(void) {                     /* викликається перед кожним запрошенням, якщо файли змінилися */
     if (!persist_ready() || fs_generation() == synced_gen) return;
@@ -766,7 +777,28 @@ static void autosync(void) {                     /* викликається п�
     sync_unlock();
     if (r != PST_OK) { puts("[disk] save failed: "); puts(persist_strerror(r)); putc('\n'); }
 }
-void sys_autosync(void) { autosync(); }          /* для стільниці */
+static void autosync_wait(void) {                /* перед вимкненням: дочекатись і чужого запису, але не вічно */
+    for (int i = 0; i < 30 * TIMER_HZ && persist_ready() && fs_generation() != synced_gen; i++) {
+        autosync();
+        __asm__ volatile("hlt");
+    }
+}
+
+/* Диск працює опитуванням, тож запис із задачі gui зупиняв би стільницю. Пише окрема задача, gui її лише будить. */
+static int saver_id = -1;
+static void saver_task(void *arg) {
+    (void)arg;
+    for (;;) { autosync(); task_sleep(60 * TIMER_HZ); }
+}
+static int saver_alive(void) {
+    const struct task *t = task_get(saver_id);
+    return t && t->state != T_UNUSED && t->state != T_ZOMBIE && !kstrcmp(t->name, "autosave");
+}
+void sys_autosync(void) {                        /* для стільниці */
+    if (!persist_ready() || fs_generation() == synced_gen) return;
+    if (saver_alive()) sched_wake(saver_id, 0);
+    else autosync();                             /* задачі немає: не вистачило місця або її зупинили */
+}
 
 static void prompt(void) {
     autosync();
@@ -1017,7 +1049,8 @@ static void cmd_format(const char *arg) {
 
 static void cmd_gui(void) {
     int r = gui_start(boot_fb_ok ? &boot_fb : 0);
-    if (r != GUI_OK) { puts("Cannot start the desktop: "); puts(gui_strerror(r)); putc('\n'); }
+    if (r != GUI_OK) { puts("Cannot start the desktop: "); puts(gui_strerror(r)); putc('\n'); return; }
+    if (!saver_alive()) saver_id = task_create("autosave", saver_task, 0);
 }
 
 /* ---------- мережа ---------- */
@@ -1200,7 +1233,7 @@ static void reboot(void) {
 }
 
 /* для меню стільниці: зберегти файли і перезавантажити */
-void sys_reboot(void) { autosync(); reboot(); }
+void sys_reboot(void) { autosync_wait(); reboot(); }
 
 static void run(const char *cmd) {
     task_reap();
@@ -1235,7 +1268,7 @@ static void run(const char *cmd) {
              "  net dhcp       get an address again\n"
              "  net static <ip> <mask> <gateway> <dns>\n"
              "  ping <host>    dns <host>\n"
-             "  web <url>      show a web page as text (http only)\n"
+             "  web <url>      show a web page as text (http:// or https://)\n"
              "  get <url> <file>   download a file (up to 64 KB)\n"
              "  wifi           Wi-Fi state; scan, connect <name> [password], disconnect\n"
              "  wifi sim       simulated access point (there are no real Wi-Fi drivers yet)\n"
@@ -1356,10 +1389,10 @@ static void run(const char *cmd) {
     } else if (!kstrcmp(cmd, "about")) {
         puts("Freedom OS 1.4 - x86 teaching kernel (IRQ, paging, tasks, fs, ring 3, disk, GUI, network, TLS)\n");
     } else if (!kstrcmp(cmd, "reboot")) {
-        autosync();
+        autosync_wait();
         reboot();
     } else if (!kstrcmp(cmd, "halt")) {
-        autosync();
+        autosync_wait();
         puts("System halted.\n");
         for (;;) __asm__ volatile("cli; hlt");
     } else {

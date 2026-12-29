@@ -10,6 +10,7 @@ static uint8_t *fb;
 static uint32_t fb_pitch;
 static int W, H;
 static int cx0, cy0, cx1, cy1;       /* прямокутник відсікання [x0,x1) x [y0,y1) */
+static int bx0, by0, bx1, by1;       /* межі кадру: відсікання ніколи не виходить за них */
 static int can_exit_mode;
 static int bochs_mode;
 
@@ -65,7 +66,7 @@ int gfx_init(const struct fbinfo *mb) {
     if (!bb) { if (bochs_mode) vbe_w(4, 0); return GFX_ENOMEM; }
     fb = (uint8_t *)addr; fb_pitch = pitch; W = w; H = h;
     for (int i = 0; i < W * H; i++) bb[i] = 0;
-    gfx_noclip();
+    gfx_bounds(0, 0, W, H);
     return GFX_OK;
 }
 
@@ -77,18 +78,26 @@ int gfx_can_exit(void) { return can_exit_mode; }
 int gfx_w(void) { return W; }
 int gfx_h(void) { return H; }
 
+void gfx_bounds(int x, int y, int w, int h) {
+    bx0 = x < 0 ? 0 : x; by0 = y < 0 ? 0 : y;
+    bx1 = x + w > W ? W : x + w; by1 = y + h > H ? H : y + h;
+    gfx_noclip();
+}
 void gfx_clip(int x, int y, int w, int h) {
-    cx0 = x < 0 ? 0 : x; cy0 = y < 0 ? 0 : y;
-    cx1 = x + w > W ? W : x + w; cy1 = y + h > H ? H : y + h;
+    cx0 = x < bx0 ? bx0 : x; cy0 = y < by0 ? by0 : y;
+    cx1 = x + w > bx1 ? bx1 : x + w; cy1 = y + h > by1 ? by1 : y + h;
 }
 void gfx_noclip(void) { gfx_clip(0, 0, W, H); }
 
 void gfx_rect(int x, int y, int w, int h, uint32_t c) {
     int x0 = x < cx0 ? cx0 : x, y0 = y < cy0 ? cy0 : y;
     int x1 = x + w > cx1 ? cx1 : x + w, y1 = y + h > cy1 ? cy1 : y + h;
+    if (x0 >= x1) return;
     for (int j = y0; j < y1; j++) {
-        uint32_t *p = bb + j * W;
-        for (int i = x0; i < x1; i++) p[i] = c;
+        uint32_t *p = bb + j * W + x0;
+        size_t n = (size_t)(x1 - x0);
+        if (n < 8) while (n) p[--n] = c;         /* запуск rep дорожчий за кілька записів */
+        else __asm__ volatile("rep stosl" : "+D"(p), "+c"(n) : "a"(c) : "memory");
     }
 }
 void gfx_frame(int x, int y, int w, int h, uint32_t c) {
@@ -110,6 +119,7 @@ static int glyph_index(uint32_t cp) {            /* двійковий пошу�
 }
 
 void gfx_glyph(int x, int y, uint32_t cp, uint32_t fg, int64_t bg) {
+    if (x >= cx1 || x + 8 <= cx0 || y >= cy1 || y + 16 <= cy0) return;
     int gi = glyph_index(cp);
     if (gi < 0) gi = glyph_index('?');
     const uint8_t *g = font_bits[gi];
@@ -159,12 +169,27 @@ int gfx_text_w(const char *s) {
     return n * 8;
 }
 
-void gfx_present(void) {
-    if (!bb) return;
-    for (int y = 0; y < H; y++) {
-        const uint32_t *src = bb + y * W;
-        uint8_t *dst = fb + (uint32_t)y * fb_pitch;
-        uint32_t n = (uint32_t)W;
+void gfx_save(int x, int y, int w, int h, uint32_t *buf) {
+    for (int j = 0; j < h; j++)
+        for (int i = 0; i < w; i++)
+            if (x + i >= 0 && x + i < W && y + j >= 0 && y + j < H) buf[j * w + i] = bb[(y + j) * W + x + i];
+}
+void gfx_restore(int x, int y, int w, int h, const uint32_t *buf) {
+    for (int j = 0; j < h; j++)
+        for (int i = 0; i < w; i++)
+            if (x + i >= 0 && x + i < W && y + j >= 0 && y + j < H) bb[(y + j) * W + x + i] = buf[j * w + i];
+}
+
+void gfx_present_rect(int x, int y, int w, int h) {
+    int x1 = x + w > W ? W : x + w, y1 = y + h > H ? H : y + h;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (!bb || x >= x1) return;
+    for (; y < y1; y++) {
+        const uint32_t *src = bb + y * W + x;
+        uint8_t *dst = fb + (uint32_t)y * fb_pitch + (uint32_t)x * 4;
+        size_t n = (size_t)(x1 - x);
         __asm__ volatile("rep movsl" : "+S"(src), "+D"(dst), "+c"(n) : : "memory");
     }
 }
+void gfx_present(void) { gfx_present_rect(0, 0, W, H); }

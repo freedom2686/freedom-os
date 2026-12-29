@@ -1,6 +1,6 @@
 /* Графічна стільниця Freedom OS: вікна, миша, панель завдань і прості програми.
- * Працює як задача ядра: опитує стан миші/клавіатури ~50 разів на секунду і перемальовує
- * екран у задній буфер, коли щось змінилось. */
+ * Працює як задача ядра: миша й клавіатура будять її одразу, решту змін вона перевіряє ~50 разів
+ * на секунду. Перемальовує лише змінені ділянки (damage), а курсор накладає поверх готового кадру. */
 #include <stdint.h>
 #include "gui.h"
 #include "gfx.h"
@@ -32,6 +32,7 @@ static inline uint8_t inb(uint16_t p) { uint8_t v; __asm__ volatile("inb %1, %0"
 #define MENU_N  7
 #define MENU_H  (MENU_N * MENU_ITEM + 8)
 #define BTN_X   4
+#define SHADOW  5                               /* тінь вікна: на стільки вона виступає праворуч і вниз */
 #define NET_X   232                             /* індикатор мережі: відступ від правого краю */
 
 #define C_WHITE   0xFFFFFF
@@ -49,7 +50,7 @@ static const uint32_t vga_pal[16] = {
 /* ================= PS/2 миша ================= */
 static volatile int mx = 512, my = 384, mbtn = 0, mwheel = 0;
 static volatile int press = 0, press_x, press_y;       /* натискання, яке стільниця ще не обробила: короткий клік міг би загубитись між кадрами */
-static volatile int gui_dirty = 1;
+static volatile int gui_tid = -1;                      /* задача стільниці: її будять миша і клавіатура */
 static int mouse_cycle = 0, mouse_ready = 0;
 static int mouse_len = 3;                       /* 4, якщо є коліщатко */
 static uint8_t mouse_pkt[4];
@@ -78,7 +79,7 @@ void mouse_byte(uint8_t b) {                    /* викликається з i
     if ((mouse_pkt[0] & 1) && !(mbtn & 1)) { press = 1; press_x = mx; press_y = my; }
     mbtn = mouse_pkt[0] & 7;
     if (mouse_len == 4) mwheel += (int8_t)(mouse_pkt[3] << 4) >> 4;       /* молодші 4 біти зі знаком */
-    gui_dirty = 1;
+    sched_wake(gui_tid, 1);
 }
 
 /* ================= клавіатура для вікон ================= */
@@ -87,7 +88,7 @@ static volatile uint32_t gk_h = 0, gk_t = 0;
 void gui_key_push(uint8_t b) {
     uint32_t n = (gk_h + 1) % 64;
     if (n != gk_t) { gk[gk_h] = b; gk_h = n; }
-    gui_dirty = 1;
+    sched_wake(gui_tid, 1);
 }
 static int gk_pop(void) {
     if (gk_h == gk_t) return -1;
@@ -135,14 +136,13 @@ struct win {
 };
 static struct win wins[MAXW];
 static int zo[MAXW], nz = 0;            /* порядок вікон знизу вгору */
-static int menu_open = 0, drag = -1, drag_dx = 0, drag_dy = 0, gui_quit = 0;
+static int menu_open = 0, menu_hover = -1, drag = -1, drag_dx = 0, drag_dy = 0, gui_quit = 0;
 
 /* зміна розміру: за які краї тягнемо, початкові розміри і позиція курсору */
 enum { E_L = 1, E_R = 2, E_T = 4, E_B = 8 };
 enum { CUR_ARROW, CUR_H, CUR_V, CUR_D1, CUR_D2 };
 #define EDGE 5
 static int rs_win = -1, rs_edges = 0, rs_mx = 0, rs_my = 0, rs_x = 0, rs_y = 0, rs_w = 0, rs_h = 0;
-static int cursor_kind = CUR_ARROW;
 static uint32_t title_tick = 0;
 static int title_id = -1;
 
@@ -390,7 +390,7 @@ static int btn_x(const struct win *w, int k) { return w->x + w->w - 26 - 24 * k;
 static void draw_window(int id, int focused) {
     struct win *w = &wins[id];
     gfx_noclip();
-    if (!w->maximized) gfx_rect(w->x + 5, w->y + 5, w->w, w->h, 0x0A1424);        /* тінь */
+    if (!w->maximized) gfx_rect(w->x + SHADOW, w->y + SHADOW, w->w, w->h, 0x0A1424);        /* тінь */
     gfx_rect(w->x, w->y, w->w, w->h, 0x15151F);
     gfx_rect(w->x + 1, w->y + 1, w->w - 2, TITLE_H - 1, focused ? C_TITLE_F : C_TITLE_U);
     char t[FS_PATH_MAX + 48];
@@ -457,8 +457,7 @@ static void draw_menu(void) {
     gfx_frame(x0, y0, MENU_W, MENU_H, C_BTN_ACT);
     for (int i = 0; i < MENU_N; i++) {
         int y = y0 + 4 + i * MENU_ITEM;
-        int hover = mx >= x0 && mx < x0 + MENU_W && my >= y && my < y + MENU_ITEM;
-        if (hover) gfx_rect(x0 + 2, y, MENU_W - 4, MENU_ITEM, C_BTN_ACT);
+        if (i == menu_hover) gfx_rect(x0 + 2, y, MENU_W - 4, MENU_ITEM, C_BTN_ACT);
         gfx_text(x0 + 16, y + 6, menu_text[i], C_WHITE, -1);
     }
 }
@@ -493,35 +492,126 @@ static void cur_init(void) {
     for (int r = 0; r < 13; r++) for (int c = 0; c < 13; c++) if (cm_get(CUR_D1, r, c)) CSET(CUR_D2, r, 12 - c);  /* ↗↙ */
 }
 
-static void draw_cursor(void) {
+static void draw_cursor(int x, int y, int kind) {
     gfx_noclip();
-    if (cursor_kind == CUR_ARROW) {
+    if (kind == CUR_ARROW) {
         for (int r = 0; r < 17; r++)
             for (int c = 0; c < 12; c++) {
                 char ch = cur_spr[r][c];
-                if (ch == 'X') gfx_pixel(mx + c, my + r, 0x000000);
-                else if (ch == '.') gfx_pixel(mx + c, my + r, C_WHITE);
+                if (ch == 'X') gfx_pixel(x + c, y + r, 0x000000);
+                else if (ch == '.') gfx_pixel(x + c, y + r, C_WHITE);
             }
         return;
     }
-    int ox = mx - 6, oy = my - 6;                    /* центр курсора - у точці вказівника */
+    int ox = x - 6, oy = y - 6;                      /* центр курсора - у точці вказівника */
     for (int pass = 0; pass < 2; pass++)
         for (int r = 0; r < 13; r++)
             for (int c = 0; c < 13; c++) {
-                if (!cm_get(cursor_kind, r, c)) continue;
+                if (!cm_get(kind, r, c)) continue;
                 if (pass == 0) { for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) gfx_pixel(ox + c + dx, oy + r + dy, 0x000000); }
                 else gfx_pixel(ox + c, oy + r, C_WHITE);
             }
 }
 
-static void render(void) {
-    draw_desktop();
-    int fid = focus_id();
-    for (int k = 0; k < nz; k++) if (!wins[zo[k]].minimized) draw_window(zo[k], zo[k] == fid);
-    draw_taskbar();
+/* ================= часткове перемальовування ================= */
+struct rect { int x, y, w, h; };
+#define DMG_MAX 16
+static struct rect dmg[DMG_MAX];                     /* змінені ділянки екрана; між собою не перетинаються */
+static int ndmg = 0;
+
+static int overlap(const struct rect *a, const struct rect *b) {
+    return a->x < b->x + b->w && b->x < a->x + a->w && a->y < b->y + b->h && b->y < a->y + a->h;
+}
+static struct rect join(const struct rect *a, const struct rect *b) {
+    int x0 = a->x < b->x ? a->x : b->x, y0 = a->y < b->y ? a->y : b->y;
+    int x1 = a->x + a->w > b->x + b->w ? a->x + a->w : b->x + b->w;
+    int y1 = a->y + a->h > b->y + b->h ? a->y + a->h : b->y + b->h;
+    struct rect r = { x0, y0, x1 - x0, y1 - y0 };
+    return r;
+}
+
+static void damage(int x, int y, int w, int h) {
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > gfx_w()) w = gfx_w() - x;
+    if (y + h > gfx_h()) h = gfx_h() - y;
+    if (w <= 0 || h <= 0) return;
+    struct rect r = { x, y, w, h };
+    for (int i = 0; i < ndmg; i++)
+        if (ndmg == DMG_MAX || overlap(&r, &dmg[i])) {  /* об'єднати; більший прямокутник міг зачепити й попередні */
+            r = join(&r, &dmg[i]);
+            dmg[i] = dmg[--ndmg];
+            i = -1;
+        }
+    dmg[ndmg++] = r;
+}
+static void damage_all(void) { damage(0, 0, gfx_w(), gfx_h()); }
+static void damage_taskbar(void) { damage(0, gfx_h() - TASK_H, gfx_w(), TASK_H); }
+static void damage_menu(void) { damage(BTN_X, gfx_h() - TASK_H - MENU_H, MENU_W, MENU_H); }
+static void damage_win(int id) {
+    const struct win *w = &wins[id];
+    if (w->used && !w->minimized) damage(w->x, w->y, w->w + SHADOW, w->h + SHADOW);
+}
+static void damage_kind(int kind) { for (int i = 0; i < MAXW; i++) if (wins[i].kind == kind) damage_win(i); }
+static void damage_strip(int kind, int y, int h) {   /* смуга вмісту вікон цього виду: y - відносно вмісту */
+    for (int i = 0; i < MAXW; i++) {
+        const struct win *w = &wins[i];
+        if (!w->used || w->minimized || w->kind != kind) continue;
+        int ch = w->h - TITLE_H - 1;
+        if (y < ch) damage(w->x + 1, w->y + TITLE_H + y, w->w - 2, y + h > ch ? ch - y : h);
+    }
+}
+static void damage_term_rows(uint32_t rows) {        /* біт y = рядок консолі y; сусідні рядки - одним прямокутником */
+    for (int y = 0; y < CON_H; y++) {
+        int y0 = y;
+        while (y < CON_H && ((rows >> y) & 1)) y++;
+        if (y > y0) damage_strip(K_TERM, y0 * 16, (y - y0) * 16);
+    }
+}
+
+static void draw_scene(const struct rect *r) {       /* перемалювати ділянку r (без курсора) у задній буфер */
+    int from = nz, fid = focus_id();                 /* усе, що нижче from, повністю закрите - не малюємо */
+    if (r->y < gfx_h() - TASK_H)
+        for (from = nz - 1; from >= 0; from--) {
+            const struct win *w = &wins[zo[from]];
+            if (!w->minimized && r->x >= w->x && r->y >= w->y && r->x + r->w <= w->x + w->w && r->y + r->h <= w->y + w->h) break;
+        }
+    gfx_bounds(r->x, r->y, r->w, r->h);
+    if (from < 0) { draw_desktop(); from = 0; }
+    for (int k = from; k < nz; k++) {
+        const struct win *w = &wins[zo[k]];
+        struct rect b = { w->x, w->y, w->w + SHADOW, w->h + SHADOW };
+        if (!w->minimized && overlap(r, &b)) draw_window(zo[k], zo[k] == fid);
+    }
+    if (r->y + r->h > gfx_h() - TASK_H) draw_taskbar();
     if (menu_open) draw_menu();
-    draw_cursor();
-    gfx_present();
+    gfx_bounds(0, 0, gfx_w(), gfx_h());
+}
+
+/* Курсор лежить у задньому буфері поверх сцени, а пікселі під ним - у cur_under. Рух миші лише повертає їх
+ * на місце і малює курсор деінде: сцена не перемальовується, на екран копіюються дві маленькі ділянки. */
+static uint32_t cur_under[17 * 17];
+static struct rect cur_box;                          /* w = 0 - курсора в буфері немає */
+static int cur_px, cur_py, cur_kind = CUR_ARROW;
+
+static void present(const struct rect *r) { gfx_present_rect(r->x, r->y, r->w, r->h); }
+
+static void repaint(int x, int y, int kind) {        /* змінені ділянки + курсор у точці (x, y) */
+    int moved = !cur_box.w || x != cur_px || y != cur_py || kind != cur_kind;
+    if (!ndmg && !moved) return;
+    struct rect old = cur_box, box = { x, y, 12, 17 };
+    if (kind != CUR_ARROW) { box.x = x - 7; box.y = y - 7; box.w = box.h = 15; }
+    if (old.w) gfx_restore(old.x, old.y, old.w, old.h, cur_under);
+    for (int i = 0; i < ndmg; i++) draw_scene(&dmg[i]);
+    gfx_save(box.x, box.y, box.w, box.h, cur_under);
+    draw_cursor(x, y, kind);
+    cur_box = box; cur_px = x; cur_py = y; cur_kind = kind;
+    for (int i = 0; i < ndmg; i++) present(&dmg[i]);
+    ndmg = 0;
+    if (!moved) return;
+    if (old.w && overlap(&old, &box)) box = join(&old, &box);   /* однією копією, щоб курсор не блимав */
+    else if (old.w) present(&old);
+    present(&box);
 }
 
 /* ================= події ================= */
@@ -748,17 +838,22 @@ static void mouse_down(int x, int y) {
 /* ================= задача стільниці ================= */
 static void browser_mouse(int x, int y, int down) {
     int id = focus_id();
-    if (id >= 0 && wins[id].kind == K_BROWSER) browser_move(x - wins[id].x - 1, y - wins[id].y - TITLE_H, down);
+    if (id >= 0 && wins[id].kind == K_BROWSER && browser_move(x - wins[id].x - 1, y - wins[id].y - TITLE_H, down)) damage_win(id);
+}
+
+static int menu_item_at(int x, int y) {
+    int y0 = gfx_h() - TASK_H - MENU_H + 4;
+    return menu_open && inside(x, y, BTN_X, y0, MENU_W, MENU_N * MENU_ITEM) ? (y - y0) / MENU_ITEM : -1;
 }
 
 static void gui_task(void *arg) {
     (void)arg;
-    int pmx = -1, pmy = -1, pb = 0;
-    uint32_t last_sec = 0xFFFFFFFFu, last_blink = 0xFFFFFFFFu;
+    int pmx = -1, pmy = -1, pb = 0, last_ua = -1;
+    uint32_t last_sec = 0xFFFFFFFFu, last_blink = 0xFFFFFFFFu, last_fs = fs_generation();
+    gui_tid = task_current();
     while (!gui_quit) {
         int x = mx, y = my, b = mbtn;
         if (x != pmx || y != pmy) {
-            gui_dirty = 1;
             if (rs_win >= 0 && (b & 1)) {
                 struct win *w = &wins[rs_win];
                 int W = gfx_w(), H = gfx_h();
@@ -774,7 +869,9 @@ static void gui_task(void *arg) {
                 if (ny + nh > H - TASK_H) nh = H - TASK_H - ny;
                 if (nw < w->minw) { if (rs_edges & E_L) nx -= w->minw - nw; nw = w->minw; }   /* мінімальний розмір */
                 if (nh < w->minh) { if (rs_edges & E_T) ny -= w->minh - nh; nh = w->minh; }
+                damage_win(rs_win);
                 w->x = nx; w->y = ny; w->w = nw; w->h = nh;
+                damage_win(rs_win);
             }
             if (drag >= 0 && (b & 1)) {
                 struct win *w = &wins[drag];
@@ -784,7 +881,9 @@ static void gui_task(void *arg) {
                 if (ny > H - TASK_H - TITLE_H) ny = H - TASK_H - TITLE_H;
                 if (nx < 60 - w->w) nx = 60 - w->w;
                 if (nx > W - 60) nx = W - 60;
+                damage_win(drag);
                 w->x = nx; w->y = ny;
+                damage_win(drag);
             }
             if (drag < 0 && rs_win < 0) browser_mouse(x, y, b & 1);
             pmx = x; pmy = y;
@@ -794,36 +893,52 @@ static void gui_task(void *arg) {
             int dz = mwheel; mwheel = 0;
             irq_restore(f);
             int bw = focus_id();
-            if (bw >= 0 && wins[bw].kind == K_BROWSER) { browser_wheel(dz); gui_dirty = 1; }
+            if (bw >= 0 && wins[bw].kind == K_BROWSER) { browser_wheel(dz); damage_win(bw); }
         }
         int pressed = press;
-        if (pressed) { press = 0; mouse_down(press_x, press_y); gui_dirty = 1; }
-        if (!(b & 1) && ((pb & 1) || pressed)) { drag = -1; rs_win = -1; browser_mouse(x, y, 0); gui_dirty = 1; }
+        if (pressed) { press = 0; mouse_down(press_x, press_y); damage_all(); }    /* клік міг змінити що завгодно */
+        if (!(b & 1) && ((pb & 1) || pressed)) { drag = -1; rs_win = -1; browser_mouse(x, y, 0); }
         pb = b;
         int k;
         while ((k = gk_pop()) >= 0) {
             int fid = focus_id();
-            if (fid >= 0 && wins[fid].kind == K_NOTES) notes_key(&wins[fid], (uint8_t)k);
-            else if (fid >= 0 && wins[fid].kind == K_FILES) files_key(&wins[fid], (uint8_t)k);
-            else if (fid >= 0 && wins[fid].kind == K_BROWSER) browser_key((uint8_t)k);
-            else if (fid >= 0 && wins[fid].kind == K_NET) netui_key((uint8_t)k);
-            gui_dirty = 1;
+            if (fid < 0) continue;
+            if (wins[fid].kind == K_NOTES) notes_key(&wins[fid], (uint8_t)k);
+            else if (wins[fid].kind == K_FILES) files_key(&wins[fid], (uint8_t)k);
+            else if (wins[fid].kind == K_BROWSER) browser_key((uint8_t)k);
+            else if (wins[fid].kind == K_NET) netui_key((uint8_t)k);
+            damage_win(fid);
         }
-        int ck = rs_win >= 0 ? kind_from_edges(rs_edges) : (drag >= 0 ? CUR_ARROW : hover_kind(x, y));
-        if (ck != cursor_kind) { cursor_kind = ck; gui_dirty = 1; }
-        if (con_take_dirty()) gui_dirty = 1;
-        if (browser_tick() | netui_tick()) gui_dirty = 1;
+        int mh = menu_item_at(x, y);
+        if (mh != menu_hover) { menu_hover = mh; damage_menu(); }
+        uint32_t rows = con_take_dirty(), fsg = fs_generation();
+        if (fsg != last_fs) { last_fs = fsg; damage_kind(K_FILES); }               /* файли міг змінити й термінал */
+        if (browser_tick()) damage_kind(K_BROWSER);
+        if (netui_tick()) { damage_kind(K_NET); damage_taskbar(); }
+        if (kb_is_ua() != last_ua) { last_ua = kb_is_ua(); damage_taskbar(); }
         uint32_t sec = sched_now() / 100, blink = sched_now() / 50;
-        if (sec != last_sec) sys_autosync();             /* раз на секунду: зміни від програм і термінала теж на диск */
-        if (sec != last_sec || blink != last_blink) { last_sec = sec; last_blink = blink; gui_dirty = 1; }
-        if (gui_dirty) { gui_dirty = 0; render(); }
-        task_sleep(2);
+        if (sec != last_sec) {
+            last_sec = sec;
+            sys_autosync();                              /* раз на секунду: зміни від програм і термінала теж на диск */
+            damage_taskbar(); damage_kind(K_ABOUT);
+        }
+        if (blink != last_blink) {                       /* блимають текстові курсори; "Мережа" заодно оновлює адреси */
+            int px, py;
+            last_blink = blink;
+            con_cursor(&px, &py);
+            rows |= 1u << py;
+            damage_kind(K_NOTES); damage_kind(K_NET);
+            damage_strip(K_FILES, 30, LIST_Y - 30); damage_strip(K_BROWSER, 0, BROWSER_BAR_H);
+        }
+        damage_term_rows(rows);
+        repaint(x, y, rs_win >= 0 ? kind_from_edges(rs_edges) : (drag >= 0 ? CUR_ARROW : hover_kind(x, y)));
+        task_sleep(2);                                   /* миша і клавіатура розбудять раніше */
     }
 }
 
 /* Паніка ядра: планувальник уже не працює, тож малюємо консоль напряму на весь екран */
 void gui_panic_render(void) {
-    gfx_noclip();
+    gfx_bounds(0, 0, gfx_w(), gfx_h());              /* паніка могла статись посеред кадру */
     gfx_rect(0, 0, gfx_w(), gfx_h(), 0x6E0A0A);
     gfx_text(40, 12, "Freedom OS - KERNEL PANIC", 0xFFFFFF, -1);
     for (int y = 0; y < CON_H; y++)
@@ -851,13 +966,14 @@ int gui_start(const struct fbinfo *fb) {
     int r = gfx_init(fb);
     if (r != GFX_OK) return r;
     for (int i = 0; i < MAXW; i++) wins[i].used = 0;
-    nz = 0; menu_open = 0; drag = -1; gui_quit = 0; gui_dirty = 1; gk_h = gk_t = 0;
+    nz = 0; menu_open = 0; drag = -1; gui_quit = 0; gk_h = gk_t = 0;
     mx = gfx_w() / 2; my = gfx_h() / 2; mbtn = 0; mwheel = 0; press = 0; mouse_cycle = 0;
     mouse_init();
     cur_init();
-    rs_win = -1; cursor_kind = CUR_ARROW;
+    rs_win = -1; menu_hover = -1; gui_tid = -1;
     gui_active = 1;
     win_open(K_TERM, 0);
+    ndmg = 0; cur_box.w = 0; damage_all();
     if (task_create("gui", gui_task, 0) < 0) {
         gui_active = 0;
         gfx_exit();
