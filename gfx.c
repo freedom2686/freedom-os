@@ -100,6 +100,27 @@ void gfx_rect(int x, int y, int w, int h, uint32_t c) {
         else __asm__ volatile("rep stosl" : "+D"(p), "+c"(n) : "a"(c) : "memory");
     }
 }
+static uint32_t blend(uint32_t d, uint32_t s, uint32_t a) {      /* два канали за одне множення; a: 0..256 */
+    uint32_t rb = d & 0xFF00FF, g = d & 0x00FF00;
+    rb += (((s & 0xFF00FF) - rb) * a) >> 8; g += (((s & 0x00FF00) - g) * a) >> 8;
+    return (rb & 0xFF00FF) | (g & 0x00FF00);
+}
+void gfx_fill(int x, int y, int w, int h, uint32_t c) {
+    uint32_t a = c >> 24;
+    if (a == 255) { gfx_rect(x, y, w, h, c & 0xFFFFFF); return; }
+    if (!a) return;
+    a += a >> 7;
+    int x0 = x < cx0 ? cx0 : x, y0 = y < cy0 ? cy0 : y, x1 = x + w > cx1 ? cx1 : x + w, y1 = y + h > cy1 ? cy1 : y + h;
+    for (int j = y0; j < y1; j++) for (int i = x0; i < x1; i++) bb[j * W + i] = blend(bb[j * W + i], c, a);
+}
+void gfx_blit(int x, int y, int w, int h, const uint32_t *px) {
+    int x0 = x < cx0 ? cx0 : x, y0 = y < cy0 ? cy0 : y, x1 = x + w > cx1 ? cx1 : x + w, y1 = y + h > cy1 ? cy1 : y + h;
+    for (int j = y0; j < y1; j++) {
+        const uint32_t *s = px + (size_t)(j - y) * (size_t)w - x;
+        uint32_t *d = bb + j * W;
+        for (int i = x0; i < x1; i++) { uint32_t a = s[i] >> 24; if (a == 255) d[i] = s[i] & 0xFFFFFF; else if (a) d[i] = blend(d[i], s[i], a + (a >> 7)); }
+    }
+}
 void gfx_frame(int x, int y, int w, int h, uint32_t c) {
     gfx_rect(x, y, w, 1, c); gfx_rect(x, y + h - 1, w, 1, c);
     gfx_rect(x, y, 1, h, c); gfx_rect(x + w - 1, y, 1, h, c);

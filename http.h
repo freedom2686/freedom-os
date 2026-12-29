@@ -12,13 +12,16 @@ struct http_resp {
     int status;
     char url[URL_MAX];                   /* остаточна адреса після переадресацій */
     char type[64], charset[24], reason[48];
+    char cors[128];                      /* Access-Control-Allow-Origin: кому можна читати відповідь зі скриптів */
+    int gzip;                            /* тіло було стиснуте (http_get уже розпакував) */
     uint8_t *body; uint32_t len;         /* body - усередині buf */
     int truncated;                       /* сторінка завелика або з'єднання обірвалось */
     uint8_t *buf;
 };
-struct http_progress { volatile int abort; volatile int stage; volatile uint32_t bytes; };    /* stage: 1 DNS, 2 з'єднання, 3 дані */
+struct http_progress { volatile int abort; volatile int stage; volatile uint32_t bytes; int keep; };    /* stage: 1 DNS, 2 з'єднання, 3 дані */
 int  http_get(const char *url, struct http_resp *r, struct http_progress *p);   /* після успіху - http_free */
 void http_free(struct http_resp *r);
+void http_idle_close(void);                                        /* закрити збережені з'єднання (http_progress.keep) */
 int  http_parse(struct http_resp *r, uint32_t total, char *location);           /* розібрати r->buf[0..total) */
 const char *http_strerror(int e);
 #endif

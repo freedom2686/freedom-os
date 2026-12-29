@@ -13,14 +13,14 @@ void *kmalloc(uint32_t n) { return malloc(n); }
 void kfree(void *p) { free(p); }
 
 /* "сервер": віддає resp порціями по 7 байт; кожне tcp_open бере наступну відповідь */
-static const char *resp[12]; static int nresp, cur = -1; static uint32_t pos; static char asked[2048];
+static const char *resp[12]; static int opened, chop, nresp, cur = -1; static uint32_t pos; static char asked[2048];
 int net_resolve(const char *h, uint32_t *ip, volatile int *a) { (void)h; (void)a; *ip = 1; return 0; }
-int tcp_open(uint32_t ip, uint16_t p, volatile int *a) { (void)ip; (void)p; (void)a; pos = 0; return ++cur < nresp ? 0 : NET_EREFUSED; }
+int tcp_open(uint32_t ip, uint16_t p, volatile int *a) { (void)ip; (void)p; (void)a; pos = 0; opened++; return ++cur < nresp ? 0 : NET_EREFUSED; }
 int tcp_send(int c, const void *d, uint32_t n) { (void)c; CHECK(n < sizeof asked); memcpy(asked, d, n); asked[n] = 0; return 0; }
 int tcp_recv(int c, void *b, uint32_t max, uint32_t t, volatile int *a) {
     (void)c; (void)t; (void)a;
     uint32_t n = (uint32_t)strlen(resp[cur]) - pos;
-    if (n > 7) n = 7;
+    if (n > (chop ? 1u : 7u)) n = chop ? 1 : 7;                              /* chop: по байту - межа відповідей не всередині порції */
     if (n > max) n = max;
     memcpy(b, resp[cur] + pos, n); pos += n;
     return (int)n;
@@ -57,7 +57,9 @@ static void urls(void) {
     printf("url ok\n");
 }
 
-static int get(const char *url, struct http_resp *r) { struct http_progress p = { 0, 0, 0 }; cur = -1; return http_get(url, r, &p); }
+static int keep;
+uint32_t sched_now(void) { return 5; }
+static int get(const char *url, struct http_resp *r) { struct http_progress p = { 0, 0, 0, keep }; cur = -1; return http_get(url, r, &p); }
 static void http(void) {
     struct http_resp r;
     nresp = 1;
@@ -86,6 +88,16 @@ static void http(void) {
     CHECK(get("http://h/", &r) == 0 && !strcmp(r.url, "https://h/") && r.len == 6); http_free(&r);
     nresp = 12; for (int i = 0; i < 12; i++) resp[i] = "HTTP/1.1 302 Found\r\nLocation: /loop\r\n\r\n";
     CHECK(get("http://h/", &r) == HTTP_EREDIR);
+    /* повторне використання з'єднання: сервер відповідає далі в тому ж потоці */
+    keep = chop = 1; opened = 0; nresp = 1;
+    resp[0] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\none\r\n0\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\ntwo";
+    CHECK(!get("http://k/", &r) && r.len == 3 && !memcmp(r.body, "one", 3) && strstr(asked, "keep-alive")); http_free(&r);
+    struct http_progress p = { 0, 0, 0, 1 };
+    CHECK(!http_get("http://k/2", &r, &p) && r.len == 3 && !memcmp(r.body, "two", 3) && opened == 1); http_free(&r);
+    resp[0] = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nA"; CHECK(!get("http://k/", &r) && opened == 2); http_free(&r);
+    nresp = 2; resp[1] = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nB";          /* старе з'єднання вже закрите: має відкритись нове */
+    CHECK(!http_get("http://k/", &r, &p) && r.body[0] == 'B' && opened == 3); http_free(&r);
+    http_idle_close(); keep = chop = 0;
     printf("http ok\n");
 }
 

@@ -1,6 +1,7 @@
 #ifndef HTML_H
 #define HTML_H
-/* HTML -> послідовність фрагментів тексту зі стилями -> рядки потрібної ширини. Без CSS і JavaScript. */
+/* HTML -> послідовність фрагментів тексту зі стилями -> рядки потрібної ширини. Без CSS і JavaScript: так сторінку
+ * показує команда web у терміналі. Вікно браузера будує справжнє дерево (dom.c, css.c, layout.c). */
 #include <stdint.h>
 
 enum { HF_BOLD = 1, HF_PRE = 2, HF_DIM = 4, HF_RULE = 8 };
@@ -25,4 +26,10 @@ struct layout { struct frag *f; uint32_t n, cap; int height; };
 void page_layout(const struct page *p, int width, struct layout *l);   /* l має бути обнулений або вже використаний */
 void layout_free(struct layout *l);
 #define LINE_H 18
+
+/* Спільне для обох розборів */
+uint32_t u8_put(char *o, uint32_t cp);                   /* кодова точка -> UTF-8 (1-4 байти) */
+uint32_t to_font(uint32_t cp, const char **s);           /* символ, який є у шрифті, або рядок ASCII у *s */
+uint32_t html_entity(const uint8_t *s, uint32_t n, uint32_t *used);      /* s після '&'; 0 = не сутність */
+char    *html_to_utf8(const uint8_t *src, uint32_t n, const char *charset, uint32_t *len);
 #endif

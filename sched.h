@@ -26,6 +26,7 @@ enum { T_UNUSED = 0, T_READY, T_SLEEPING, T_ZOMBIE, T_NEW, T_WAITKEY };
 struct fdesc { int node; uint32_t pos; int mode; };   /* node < 0 = дескриптор вільний */
 
 struct task {
+    uint8_t fpu[512] __attribute__((aligned(16)));   /* стан FPU/SSE (fxsave), коли задача не виконується */
     uintptr_t rsp;            /* збережений вказівник стека ядра */
     uint8_t *stack;           /* стек ядра задачі (kmalloc) */
     uintptr_t kstack_top;     /* верх стека ядра (TSS.rsp0 для процесів ring 3) */
@@ -43,6 +44,7 @@ struct task {
 void sched_init(void);
 uintptr_t schedule(uintptr_t cur_rsp);               /* викликається з IRQ0 */
 int  task_create(const char *name, void (*fn)(void *), void *arg);
+int  task_create_big(const char *name, void (*fn)(void *), void *arg, uint32_t stack);      /* зі своїм розміром стека */
 int  task_create_user(const char *name, const uint8_t *image, uint32_t size, int cwd, const char *args);
 int  task_current(void);
 void task_sleep(uint32_t ticks);                      /* може закінчитись раніше: див. sched_wake */

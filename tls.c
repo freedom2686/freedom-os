@@ -39,7 +39,7 @@ struct tls_conn {
     uint8_t msg[9000];                          /* буфер для handshake-повідомлень (Certificate - найбільше) */
     struct x509_cert chain[MAX_CHAIN];          /* ~1.3 КБ кожен - занадто багато для стека задачі (8 КБ) */
 };
-#define TLS_N 2
+#define TLS_N 4                                 /* браузер тримає до двох відкритими про запас (http.c) */
 static struct tls_conn conns[TLS_N];
 
 /* ================= запис (рівень TLS record) ================= */

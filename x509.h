@@ -11,7 +11,7 @@
  * У реальних CA вони завжди узгоджені (SHA-256 з P-256, SHA-384 з P-384) - лише ці дві пари й підтримуємо. */
 enum { X509_RSA_SHA256, X509_ECDSA_SHA256, X509_RSA_SHA384, X509_ECDSA_SHA384 };
 enum { X509_KEY_RSA, X509_KEY_P256, X509_KEY_P384 };
-#define X509_MAX_SAN 16
+#define X509_MAX_SAN 100
 
 struct x509_pubkey {
     int type;                           /* X509_KEY_* */

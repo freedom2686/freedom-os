@@ -15,6 +15,8 @@ void gfx_noclip(void);
 void gfx_rect(int x, int y, int w, int h, uint32_t c);
 void gfx_frame(int x, int y, int w, int h, uint32_t c);
 void gfx_pixel(int x, int y, uint32_t c);
+void gfx_fill(int x, int y, int w, int h, uint32_t argb);               /* прямокутник із прозорістю: 0xAARRGGBB */
+void gfx_blit(int x, int y, int w, int h, const uint32_t *argb);        /* картинка w*h з прозорістю */
 void gfx_glyph(int x, int y, uint32_t cp, uint32_t fg, int64_t bg);   /* bg < 0 - прозорий фон */
 int  gfx_text(int x, int y, const char *utf8, uint32_t fg, int64_t bg);  /* повертає x після тексту */
 int  gfx_text_w(const char *utf8);

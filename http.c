@@ -1,97 +1,14 @@
-/* HTTP/1.1 клієнт: лише GET, переадресації, chunked. HTTPS - через tls.c (TLS 1.2, ECDHE+AES-GCM). */
+/* HTTP/1.1 клієнт: лише GET, переадресації, chunked, gzip. HTTPS - через tls.c (TLS 1.2, ECDHE+AES-GCM). */
 #include "http.h"
 #include "net.h"
 #include "tls.h"
+#include "inflate.h"
+#include "sched.h"
 #include "klib.h"
 #include "mem.h"
 
-#define MAX_BODY (1024u * 1024u)
-
-/* ================= адреси ================= */
-static int has_scheme(const char *s) {                 /* довжина "схеми" перед ':' або 0 */
-    int n = 0;
-    while ((ks_lower(s[n]) >= 'a' && ks_lower(s[n]) <= 'z') || (n && ((s[n] >= '0' && s[n] <= '9') || s[n] == '+' || s[n] == '-' || s[n] == '.'))) n++;
-    return n && s[n] == ':' ? n : 0;
-}
-/* Дописати символ шляху; пробіли, керівні та не-ASCII байти - у вигляді %XX (вони ламали б рядок запиту) */
-static int put_path(char *out, uint32_t *n, uint32_t max, uint8_t c) {
-    static const char hex[] = "0123456789ABCDEF";
-    int esc = c <= 32 || c >= 127 || c == '"' || c == '<' || c == '>';
-    if (*n + (esc ? 3 : 1) >= max) return -1;
-    if (esc) { out[(*n)++] = '%'; out[(*n)++] = hex[c >> 4]; out[(*n)++] = hex[c & 15]; }
-    else out[(*n)++] = (char)c;
-    return 0;
-}
-int url_parse(const char *s, struct url *u) {
-    while (*s == ' ') s++;
-    u->https = 0; u->port = 80;
-    int k = has_scheme(s);
-    if (k && s[k + 1] == '/' && s[k + 2] == '/') {
-        if (k == 5 && ks_ieqn(s, "https", 5)) { u->https = 1; u->port = 443; }
-        else if (k != 4 || !ks_ieqn(s, "http", 4)) return HTTP_EURL;
-        s += k + 3;
-    }
-    uint32_t n = 0;
-    for (; *s && *s != '/' && *s != '?' && *s != '#' && *s != ':'; s++) {
-        char c = ks_lower(*s);
-        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_')) return HTTP_EURL;
-        if (n + 1 >= sizeof u->host) return HTTP_EURL;
-        u->host[n++] = c;
-    }
-    u->host[n] = 0;
-    if (!n) return HTTP_EURL;
-    if (*s == ':') {
-        uint32_t p = 0;
-        for (s++; *s >= '0' && *s <= '9'; s++) { p = p * 10 + (uint32_t)(*s - '0'); if (p > 65535) return HTTP_EURL; }
-        if (!p || (*s && *s != '/' && *s != '?' && *s != '#')) return HTTP_EURL;
-        u->port = (uint16_t)p;
-    }
-    n = 0;
-    if (*s != '/') u->path[n++] = '/';
-    for (; *s && *s != '#'; s++) if (put_path(u->path, &n, sizeof u->path, (uint8_t)*s)) return HTTP_EURL;
-    u->path[n] = 0;
-    return 0;
-}
-
-int url_join(const char *base, const char *ref, char *out) {
-    while (*ref == ' ' || *ref == '\n' || *ref == '\t' || *ref == '\r') ref++;
-    int k = has_scheme(ref);
-    if (k && !((k == 4 && ks_ieqn(ref, "http", 4)) || (k == 5 && ks_ieqn(ref, "https", 5)) || (k == 5 && ks_ieqn(ref, "about", 5)))) return HTTP_EURL;   /* mailto:, javascript: ... */
-    if (strlen(ref) >= URL_MAX || strlen(base) >= URL_MAX) return HTTP_EURL;
-    if (k) { ks_cpy(out, ref, URL_MAX); return 0; }
-
-    uint32_t root = 0, end = 0, cut = 0;               /* root: кінець "http://host", cut: кінець каталогу */
-    while (base[end] && base[end] != '#') end++;
-    for (uint32_t i = 0; i + 2 < end && !root; i++) if (base[i] == ':' && base[i + 1] == '/' && base[i + 2] == '/') root = i + 3;
-    if (!root) return HTTP_EURL;
-    uint32_t scheme = root - 2;
-    while (root < end && base[root] != '/' && base[root] != '?') root++;
-    uint32_t q = root;
-    while (q < end && base[q] != '?') q++;
-    for (cut = q; cut > root && base[cut - 1] != '/'; cut--) { }
-
-    uint32_t keep = ref[0] == '/' && ref[1] == '/' ? scheme : ref[0] == '/' ? root : ref[0] == '?' ? q : ref[0] == '#' || !ref[0] ? end : cut;
-    if (keep + strlen(ref) + 2 > URL_MAX) return HTTP_EURL;
-    memcpy(out, base, keep); out[keep] = 0;
-    if (keep == cut && cut == root && ref[0] != '/' && ref[0] != '#' && ref[0] != '?') ks_cat(out, "/", URL_MAX);
-    ks_cat(out, ref, URL_MAX);
-    if (keep == scheme || ref[0] == '#') return 0;
-
-    uint32_t w = root, i = root;                       /* прибрати "." і ".." зі шляху */
-    while (out[i] && out[i] != '?' && out[i] != '#') {
-        uint32_t s = i + 1, e = s;                     /* out[i] == '/' */
-        while (out[e] && out[e] != '/' && out[e] != '?' && out[e] != '#') e++;
-        int last = out[e] != '/';
-        if (e - s == 1 && out[s] == '.') { if (last) out[w++] = '/'; }
-        else if (e - s == 2 && out[s] == '.' && out[s + 1] == '.') {
-            while (w > root && out[--w] != '/') { }
-            if (last) out[w++] = '/';
-        } else { memmove(out + w, out + i, e - i); w += e - i; }
-        i = e;
-    }
-    memmove(out + w, out + i, strlen(out + i) + 1);
-    return 0;
-}
+#define MAX_BODY (4096u * 1024u)
+#define MAX_PLAIN (3u * MAX_BODY)        /* після розпакування gzip */
 
 /* ================= відповідь ================= */
 static uint32_t line_end(const uint8_t *b, uint32_t i, uint32_t n) { while (i < n && b[i] != '\n') i++; return i; }
@@ -132,7 +49,7 @@ int http_parse(struct http_resp *r, uint32_t total, char *location) {
     uint8_t *b = r->buf;
     uint32_t i = 0, clen = 0;
     int chunked = 0, has_len = 0;
-    r->type[0] = r->charset[0] = r->reason[0] = location[0] = 0; r->truncated = 0;
+    r->type[0] = r->charset[0] = r->reason[0] = r->cors[0] = location[0] = 0; r->truncated = r->gzip = 0;
     if (total < 12 || memcmp(b, "HTTP/", 5)) return HTTP_EPROTO;
     while (i < total && b[i] != ' ' && b[i] != '\n') i++;
     r->status = 0;
@@ -161,6 +78,8 @@ int http_parse(struct http_resp *r, uint32_t total, char *location) {
             copy_field(t, sizeof t, v, vn);
             chunked = ks_ieqn(t, "chunked", 7);
         } else if (hn == 8 && ks_ieqn(h, "location", 8)) copy_field(location, URL_MAX, v, vn);
+        else if (hn == 27 && ks_ieqn(h, "access-control-allow-origin", 27)) copy_field(r->cors, sizeof r->cors, v, vn);
+        else if (hn == 16 && ks_ieqn(h, "content-encoding", 16)) { copy_field(t, sizeof t, v, vn); r->gzip = ks_ieqn(t, "gzip", 4) || ks_ieqn(t, "x-gzip", 6); }
         else if (hn == 12 && ks_ieqn(h, "content-type", 12)) {
             char f[128];
             copy_field(f, sizeof f, v, vn);
@@ -184,47 +103,96 @@ int http_parse(struct http_resp *r, uint32_t total, char *location) {
     return 0;
 }
 
-/* Чи вже прийшла вся відповідь? (не чекати, доки сервер закриє з'єднання) */
-static int complete(const uint8_t *b, uint32_t n) {
+/* Чи вже прийшла вся відповідь? (не чекати, доки сервер закриє з'єднання). *keep = 0, якщо він закриє його сам */
+static int complete(const uint8_t *b, uint32_t n, int *keep) {
     uint32_t i = 0, clen = 0;
-    int has_len = 0;
+    int has_len = 0, chunked = 0, st = n > 12 ? (b[9] - '0') * 100 + (b[10] - '0') * 10 + b[11] - '0' : 0;
+    *keep = n > 8 && b[7] == '1';                       /* HTTP/1.1 */
     while (i < n) {
         uint32_t e = line_end(b, i, n);
         if (e >= n) return 0;
-        if (e == i || (e == i + 1 && b[i] == '\r')) return has_len && n - e - 1 >= clen;
-        if (e - i > 15 && ks_ieqn((const char *)b + i, "content-length:", 15)) {
+        const char *h = (const char *)b + i;
+        if (e == i || (e == i + 1 && b[i] == '\r')) {
+            i = e + 1;
+            if (st == 204 || st == 304) return 1;
+            if (!chunked) return has_len && n - i >= clen;
+            for (;;) {                                  /* стрибаємо від шматка до шматка */
+                uint32_t v = 0, k = i;
+                for (; k < n; k++) { uint8_t c = b[k] | 32; if (b[k] >= '0' && b[k] <= '9') v = v * 16 + b[k] - '0'; else if (c >= 'a' && c <= 'f') v = v * 16 + c - 'a' + 10u; else break; if (v > 0x00FFFFFF) return 0; }
+                k = line_end(b, k, n);
+                if (k >= n) return 0;
+                k++;
+                if (!v) return n - k >= 2;              /* порожній рядок після останнього шматка (трейлерів не чекаємо) */
+                if (n - k < v + 2) return 0;
+                i = k + v + 2;
+            }
+        }
+        if (e - i > 15 && ks_ieqn(h, "content-length:", 15)) {
             has_len = 1;
             for (uint32_t k = i + 15; k < e; k++) if (b[k] >= '0' && b[k] <= '9' && clen < 100000000) clen = clen * 10 + b[k] - '0';
-        }
+        } else if (e - i > 18 && ks_ieqn(h, "transfer-encoding:", 18)) { for (uint32_t k = i + 18; k + 7 <= e; k++) if (ks_ieqn((const char *)b + k, "chunked", 7)) chunked = 1; }
+        else if (e - i > 11 && ks_ieqn(h, "connection:", 11)) { for (uint32_t k = i + 11; k + 5 <= e; k++) if (ks_ieqn((const char *)b + k, "close", 5)) *keep = 0; }
         i = e + 1;
     }
     return 0;
 }
 
+/* З'єднання, які сервер дозволив лишити відкритими: наступний файл із того ж сайту не чекатиме DNS, TCP і TLS.
+ * Користується ними лише браузер (http_progress.keep) - тобто одна задача, тож без замків. */
+#define KEEP_N 2
+#define KEEP_TICKS 1000u
+static struct { char host[128]; uint16_t port; int https, c, used; uint32_t at; } idle[KEEP_N];
+
+static void conn_close(int https, int c) { if (https) tls_close(c); else tcp_close(c); }
+static int conn_take(const struct url *u) {            /* -1 = немає */
+    int r = -1;
+    for (int i = 0; i < KEEP_N; i++) {
+        if (!idle[i].used) continue;
+        int old = sched_now() - idle[i].at > KEEP_TICKS;
+        if (!old && (r >= 0 || idle[i].port != u->port || idle[i].https != u->https || !ks_eq(idle[i].host, u->host))) continue;
+        idle[i].used = 0;
+        if (old) conn_close(idle[i].https, idle[i].c); else r = idle[i].c;
+    }
+    return r;
+}
+static void conn_keep(const struct url *u, int c) {
+    int k = 0;
+    for (int i = 0; i < KEEP_N; i++) { if (!idle[i].used) { k = i; break; } if (idle[i].at < idle[k].at) k = i; }
+    if (idle[k].used) conn_close(idle[k].https, idle[k].c);
+    ks_cpy(idle[k].host, u->host, sizeof idle[k].host);
+    idle[k].port = u->port; idle[k].https = u->https; idle[k].c = c; idle[k].at = sched_now(); idle[k].used = 1;
+}
+void http_idle_close(void) { for (int i = 0; i < KEEP_N; i++) if (idle[i].used) { idle[i].used = 0; conn_close(idle[i].https, idle[i].c); } }
+
 static int fetch(const struct url *u, struct http_resp *r, struct http_progress *p, uint32_t *total) {
-    static const char hdrs[] = "User-Agent: FreedomOS/1.3 (text browser)\r\nAccept: text/html, text/plain, */*;q=0.1\r\n"
-                               "Accept-Encoding: identity\r\nAccept-Language: uk, en;q=0.8\r\nConnection: close\r\n\r\n";
+    static const char hdrs[] = "User-Agent: Mozilla/5.0 (FreedomOS; x86_64) FreedomOS/1.5\r\n"
+                               "Accept: text/html, text/css, application/javascript, image/png, image/jpeg, image/gif, */*;q=0.1\r\n"
+                               "Accept-Encoding: gzip\r\nAccept-Language: uk, en;q=0.8\r\nConnection: ";
     uint32_t ip, cap = 32768, n = 0;
-    p->stage = 1;
-    int e = net_resolve(u->host, &ip, &p->abort);
-    if (e) return e;
-    p->stage = 2;
-    int c = u->https ? tls_open(ip, u->port, u->host, &p->abort) : tcp_open(ip, u->port, &p->abort);
-    if (c < 0) return c;
+    int e = 0, c = p->keep ? conn_take(u) : -1, reused = c >= 0, done = 0, keep = 0;
+again:
+    if (c < 0) {
+        p->stage = 1;
+        e = net_resolve(u->host, &ip, &p->abort);
+        if (e) return e;
+        p->stage = 2;
+        c = u->https ? tls_open(ip, u->port, u->host, &p->abort) : tcp_open(ip, u->port, &p->abort);
+        if (c < 0) return c;
+    }
     p->stage = 3;
-    char *req = kmalloc(URL_MAX + 512);
-    r->buf = kmalloc(cap);
-    if (!req || !r->buf) { kfree(req); u->https ? tls_close(c) : tcp_close(c); return NET_ENOMEM; }
-    ks_cpy(req, "GET ", URL_MAX + 512); ks_cat(req, u->path, URL_MAX + 512);
-    ks_cat(req, " HTTP/1.1\r\nHost: ", URL_MAX + 512); ks_cat(req, u->host, URL_MAX + 512);
-    if (u->port != (u->https ? 443u : 80u)) { ks_cat(req, ":", URL_MAX + 512); ks_catu(req, u->port, URL_MAX + 512); }
-    ks_cat(req, "\r\n", URL_MAX + 512); ks_cat(req, hdrs, URL_MAX + 512);
+    char *req = kmalloc(URL_MAX + 640);
+    if (!r->buf) r->buf = kmalloc(cap);
+    if (!req || !r->buf) { kfree(req); conn_close(u->https, c); return NET_ENOMEM; }
+    ks_cpy(req, "GET ", URL_MAX + 640); ks_cat(req, u->path, URL_MAX + 640);
+    ks_cat(req, " HTTP/1.1\r\nHost: ", URL_MAX + 640); ks_cat(req, u->host, URL_MAX + 640);
+    if (u->port != (u->https ? 443u : 80u)) { ks_cat(req, ":", URL_MAX + 640); ks_catu(req, u->port, URL_MAX + 640); }
+    ks_cat(req, "\r\n", URL_MAX + 640); ks_cat(req, hdrs, URL_MAX + 640); ks_cat(req, p->keep ? "keep-alive\r\n\r\n" : "close\r\n\r\n", URL_MAX + 640);
     uint32_t reqlen = (uint32_t)strlen(req);
     e = u->https ? tls_send(c, req, reqlen) : tcp_send(c, req, reqlen);
     kfree(req);
     while (!e) {
         if (n == cap) {
-            if (cap >= MAX_BODY) break;                /* завелика сторінка: показуємо початок */
+            if (cap >= MAX_BODY) break;                /* завеликий файл: беремо початок */
             uint8_t *nb = kmalloc(cap * 2);
             if (!nb) break;
             memcpy(nb, r->buf, n);
@@ -234,9 +202,14 @@ static int fetch(const struct url *u, struct http_resp *r, struct http_progress 
         if (k < 0) { if (!n || k == NET_EABORT) e = k; break; }        /* обрив посередині: що є, те й показуємо */
         if (!k) break;
         n += (uint32_t)k; p->bytes = n;
-        if (complete(r->buf, n)) break;
+        if (complete(r->buf, n, &keep)) { done = 1; break; }
     }
-    if (u->https) tls_close(c); else tcp_close(c);
+    if (reused && !n && e != NET_EABORT) {              /* сервер тим часом закрив старе з'єднання: спробувати з новим */
+        conn_close(u->https, c);
+        c = -1; reused = 0; e = 0;
+        goto again;
+    }
+    if (done && keep && !e && p->keep) conn_keep(u, c); else conn_close(u->https, c);
     *total = n;
     return e;
 }
@@ -260,6 +233,11 @@ int http_get(const char *url, struct http_resp *r, struct http_progress *p) {
         if (e) break;
         ks_cpy(r->url, next, sizeof r->url);
         kfree(r->buf); r->buf = r->body = 0; r->len = 0;
+    }
+    if (!e && r->gzip && r->len) {
+        uint32_t n;
+        uint8_t *o = gunzip(r->body, r->len, MAX_PLAIN, &n);
+        if (o) { kfree(r->buf); r->buf = r->body = o; r->len = n; } else e = HTTP_EPROTO;
     }
     if (e) http_free(r);
     kfree(u); kfree(loc); kfree(next);

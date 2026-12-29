@@ -367,7 +367,7 @@ static void draw_about(int cx, int cy, int cw, int ch) {
     gfx_rect(cx, cy, cw, ch, 0xF4F4F4);
     char b[96], t[24];
     gfx_text_scaled(cx + 16, cy + 12, "Freedom OS", 0x2D6CDF, 2);
-    gfx_text(cx + 16, cy + 52, "Версія 1.4 · написана мовою C з нуля", 0x333333, -1);
+    gfx_text(cx + 16, cy + 52, "Версія 1.5 · написана мовою C з нуля", 0x333333, -1);
     b[0] = 0; u2s(sys_ram_kb / 1024, t); scat(scat(scat(b, "Пам'ять: "), t), " МБ");
     gfx_text(cx + 16, cy + 84, b, 0x111111, -1);
     b[0] = 0;

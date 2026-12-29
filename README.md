@@ -19,7 +19,7 @@ a TCP/IP network stack and a simple web browser.
 - Graphical desktop (`gui`) with windows, mouse, files, notes and Ukrainian input
 - Ethernet (Intel e1000/e1000e, Realtek RTL8139) with ARP, IPv4, ICMP, UDP, DHCP, DNS and a TCP client
 - TLS 1.2 (ECDHE/X25519 + AES-128-GCM, RSA/ECDSA-P256/P384 certificates, ~24 embedded root CAs) — see below
-- Prototype text web browser (HTTP and HTTPS) in the desktop, and `web` / `get` in the shell
+- Web browser in the desktop: HTML, CSS, JavaScript, PNG/JPEG/GIF/BMP pictures, HTTP and HTTPS; `web` (text only) and `get` in the shell
 - Prototype Wi-Fi client (802.11 + WPA2-PSK), currently only with a **simulated** radio — see below
 
 ## Requirements
@@ -135,14 +135,38 @@ Start the desktop (`gui`), open the menu and choose **Браузер**. Type an 
 or search words and press Enter. Arrows, PageUp/PageDown, Home/End, Space, the
 mouse wheel and the scrollbar scroll; F5 reloads; Backspace goes back.
 
-It is a prototype and shows text only: headings, lists, links, preformatted
-text, UTF-8 and windows-1251. Both `http://` and `https://` work. Search goes
-through [FrogFind](http://frogfind.com), a third-party service that sees the
-search terms (and, for `http://` pages opened via its reader fallback, the
-page itself — see the TLS section below for when that fallback is offered).
+The **JS** button turns scripts off and on (and reloads the page). `about:log`
+shows messages and errors from the previous page's scripts. Search goes through
+[FrogFind](http://frogfind.com), a third-party service that sees the search
+terms (and, for pages opened via its reader fallback, the page itself — see the
+TLS section below for when that fallback is offered).
 
-Not supported yet: images, CSS, JavaScript, forms, cookies and `#anchors`, or
-pages over 1 MB (the beginning is shown).
+Everything is written from scratch for this kernel:
+
+- **CSS** (`css.c`, `layout.c`): selectors, cascade, variables, `calc()`, media
+  queries, box model, floats, positioning, flexbox, grid, tables, lists,
+  background pictures
+- **JavaScript** (`js*.c`, `jslib.js`): most of ES2017 plus common newer syntax
+  (classes with private fields, `async`/`await`, generators, `?.`, `??`), a
+  garbage collector, the DOM, events, timers, `fetch`. jQuery, React 18, Vue 2,
+  Preact, Lodash, D3, Bootstrap and Moment were tried and work
+- **Pictures** (`img.c`): PNG, JPEG (including progressive), GIF (animated), BMP
+- Forms that use GET
+
+Not supported: video and sound, SVG, WebP and AVIF, web fonts (there is one
+8x16 font, drawn at whole-number sizes), JavaScript modules (`import`/`export`),
+`<canvas>`, POST forms, cookies sent to servers (so no logging in), rounded
+corners, shadows, CSS animations, `:hover`, `::before`/`::after`. Large modern
+sites are usually readable but look simplified. Limits per page: 4 MB per file,
+80 pictures, 48 scripts; a script that runs for 10 seconds without a pause is
+stopped, and so are all scripts of a page that runs out of memory.
+
+**Security.** The browser runs inside the kernel (ring 0), so there is no
+sandbox: a memory bug in the page, picture or script code could be used by a
+hostile page to take over the whole system. The code is fuzzed with sanitizers
+in `make test`, but it has not been reviewed. Scripts can only read responses
+from the same site or ones that allow it (CORS), and an `https://` page never
+loads anything over plain `http://`. Turn JS off for sites you don't trust.
 
 ## HTTPS / TLS (`tls.c`, `x509.c`, `roots.c`, `crypto.c`, `bignum.c`, `p256.c`, `x25519.c`, `rsa.c`, `asn1.c`)
 
@@ -257,7 +281,7 @@ Addresses are virtual; the kernel maps RAM one to one, so there they equal physi
 | Address | Contents |
 |---|---|
 | `0` | not mapped (catches null pointers) |
-| `0x100000` (1 MB) | kernel, then the page bitmap and the kernel heap (up to 16 MB) |
+| `0x100000` (1 MB) | kernel, then the page bitmap and the kernel heap (half of the free memory, up to 512 MB) |
 | up to 3 GB | the rest of RAM (memory above 3 GB is not used) |
 | 3–4 GB | device memory: framebuffer, network card |
 | `0x8000000000` (512 GB) | user program: code and data, 16 KB stack at the top of a 4 MB window |
@@ -290,6 +314,13 @@ rtc.c                    CMOS real-time clock (for certificate expiry checks)
 tls.c                    TLS 1.2 client: record layer, ECDHE handshake, AES-GCM
 http.c, html.c           HTTP/HTTPS client, HTML parser and text layout
 browser.c, netui.c       browser window, network window
+page.c                   a live page: load order, events, forms, scripts <-> window
+dom.c, css.c, layout.c   HTML tree, style sheets, layout into a list of things to draw
+img.c, inflate.c         picture decoders, DEFLATE and gzip
+js.c, jsparse.c          JavaScript: values, garbage collector, execution; parser
+jslib.c, jsregex.c       built-in objects, regular expressions
+jsdom.c, jslib.js        script access to the page; the part of the library written in JavaScript
+pool.c, url.c            per-page memory pool, URL parsing
 klib.c / klib.h          memcpy and small string helpers
 linker.ld                kernel linker script
 user/                    ring-3 user programs + user-mode linker script (user.ld) + ulib.h

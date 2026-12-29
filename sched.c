@@ -62,8 +62,27 @@ static void init_fds(struct task *t) {
     t->cwd = 0;
 }
 
+/* ---------- FPU ---------- */
+/* Ядро збирається без SSE, тому перериванням регістри зберігати не треба - досить перемикати їх разом із задачею.
+ * Користуються ними рушій JavaScript (числа double) і програми ring 3. */
+static uint8_t fpu_clean[512] __attribute__((aligned(16)));
+
+static void fpu_init(void) {
+    uint64_t v; uint32_t mxcsr = 0x1F80;                 /* усі винятки замасковано */
+    __asm__ volatile("mov %%cr0, %0" : "=r"(v));
+    v = (v & ~(uint64_t)0xC) | 0x22;                     /* EM = TS = 0, MP = NE = 1 */
+    __asm__ volatile("mov %0, %%cr0" : : "r"(v));
+    __asm__ volatile("mov %%cr4, %0" : "=r"(v));
+    v |= 0x600;                                          /* OSFXSR + OSXMMEXCPT */
+    __asm__ volatile("mov %0, %%cr4" : : "r"(v));
+    __asm__ volatile("fninit\n ldmxcsr %0" : : "m"(mxcsr));
+    __asm__ volatile("fxsave %0" : "=m"(fpu_clean));
+}
+static void fpu_reset(struct task *t) { for (int i = 0; i < 512; i++) t->fpu[i] = fpu_clean[i]; }
+
 /* ---------- планувальник ---------- */
 void sched_init(void) {
+    fpu_init();
     for (int i = 0; i < MAX_TASKS; i++) {
         tasks[i].state = T_UNUSED; tasks[i].cr3 = 0; tasks[i].is_user = 0; tasks[i].stack = 0;
         init_fds(&tasks[i]);
@@ -93,7 +112,11 @@ static uintptr_t pick_next(uintptr_t cur_rsp, int tick) {
     }
     if (urgent_id >= 0 && tasks[urgent_id].state == T_READY) next = urgent_id;
     urgent_id = -1;
-    if (next >= 0) cur = next;
+    if (next >= 0 && next != cur) {
+        __asm__ volatile("fxsave %0" : "=m"(tasks[cur].fpu));
+        cur = next;
+        __asm__ volatile("fxrstor %0" : : "m"(tasks[cur].fpu));
+    }
     struct task *t = &tasks[cur];
     if (t->is_user) tss_set_rsp0(t->kstack_top);      /* куди CPU переключиться при перериванні з ring 3 */
     uintptr_t want = t->cr3 ? t->cr3 : kernel_cr3;
@@ -158,17 +181,18 @@ static void task_exit(void) {                         /* сюди потрапл
     for (;;) __asm__ volatile("hlt");
 }
 
-int task_create(const char *name, void (*fn)(void *), void *arg) {
+int task_create(const char *name, void (*fn)(void *), void *arg) { return task_create_big(name, fn, arg, STACK_SIZE); }
+int task_create_big(const char *name, void (*fn)(void *), void *arg, uint32_t size) {      /* size кратний 16 */
     uint32_t f = irq_save();
     int id = -1;
     for (int i = 1; i < MAX_TASKS; i++) if (tasks[i].state == T_UNUSED) { id = i; break; }
     if (id < 0) { irq_restore(f); return -2; }
-    uint8_t *stack = kmalloc(STACK_SIZE);
+    uint8_t *stack = kmalloc(size);
     if (!stack) { irq_restore(f); return -2; }
 
-    uint64_t *top = (uint64_t *)(stack + STACK_SIZE);
+    uint64_t *top = (uint64_t *)(stack + size);
     *--top = (uintptr_t)task_exit;                    /* адреса повернення fn */
-    struct regs *r = (struct regs *)(stack + STACK_SIZE - 16) - 1;
+    struct regs *r = (struct regs *)(stack + size - 16) - 1;
     uint64_t *w = (uint64_t *)r;
     for (unsigned i = 0; i < sizeof(*r) / 8; i++) w[i] = 0;
     r->rdi = (uintptr_t)arg;                          /* перший аргумент fn */
@@ -180,9 +204,9 @@ int task_create(const char *name, void (*fn)(void *), void *arg) {
 
     struct task *t = &tasks[id];
     t->stack = stack; t->rsp = (uintptr_t)r; t->wake = 0; t->wake_pending = 0; t->runtime = 0;
-    t->kstack_top = (uintptr_t)(stack + STACK_SIZE);
+    t->kstack_top = (uintptr_t)(stack + size);
     t->cr3 = 0; t->is_user = 0;
-    init_fds(t);
+    init_fds(t); fpu_reset(t);
     set_name(t, name);
     t->state = T_READY;
     irq_restore(f);
@@ -251,7 +275,7 @@ int task_create_user(const char *name, const uint8_t *img, uint32_t size, int cw
     t->stack = kstack; t->rsp = (uintptr_t)r; t->wake = 0; t->wake_pending = 0; t->runtime = 0;
     t->kstack_top = (uintptr_t)(kstack + STACK_SIZE);
     t->cr3 = dir; t->is_user = 1;
-    init_fds(t);
+    init_fds(t); fpu_reset(t);
     t->cwd = cwd;
     set_name(t, name);
     slot_text(id, 'P', t->name, 0x3F);

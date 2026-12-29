@@ -1,4 +1,4 @@
-/* Freedom OS 1.4: HTTPS (TLS 1.2, X.509); 1.3: мережа (Ethernet, TCP/IP, прототип Wi-Fi) і браузер; 1.2: файли в GUI, захист /bin; 1.1: зміна розміру вікон; 1.0: стільниця (вікна, миша), кирилиця (UTF-8) і українська розкладка.
+/* Freedom OS 1.5: CSS, картинки і JavaScript у браузері; 1.4: HTTPS (TLS 1.2, X.509); 1.3: мережа (Ethernet, TCP/IP, прототип Wi-Fi) і браузер; 1.2: файли в GUI, захист /bin; 1.1: зміна розміру вікон; 1.0: стільниця (вікна, миша), кирилиця (UTF-8) і українська розкладка.
  * Увага: текстовий режим VGA знає лише CP437, тому весь вивід англійською. */
 #include <stdint.h>
 #include <stddef.h>
@@ -609,7 +609,7 @@ static void mem_init(uint32_t magic, struct mbinfo *mbi) {
     pmm_reserve_range((uintptr_t)mbi, (uintptr_t)mbi + FRAME_SIZE);
 
     uintptr_t half = (pmm_free_count() * FRAME_SIZE / 2) & ~(FRAME_SIZE - 1);
-    heap_size = half > 16 * MB ? 16 * MB : (uint32_t)half;
+    heap_size = half > 512 * MB ? 512 * MB : (uint32_t)half;      /* браузер: картинки, дерево сторінки, купа JavaScript */
     pmm_reserve_range(bm_end, bm_end + heap_size);
     heap_init((void *)bm_end, heap_size);
     paging_init(ram_top);
@@ -1395,7 +1395,7 @@ static void run(const char *cmd) {
         __asm__ volatile("xor %%edx, %%edx\n mov $1, %%eax\n xor %%ecx, %%ecx\n div %%ecx"
                          : : : "eax", "ecx", "edx");
     } else if (!kstrcmp(cmd, "about")) {
-        puts("Freedom OS 1.4 - x86-64 teaching kernel (IRQ, paging, tasks, fs, ring 3, disk, GUI, network, TLS)\n");
+        puts("Freedom OS 1.5 - x86-64 teaching kernel (IRQ, paging, tasks, fs, ring 3, disk, GUI, network, TLS)\n");
     } else if (!kstrcmp(cmd, "reboot")) {
         autosync_wait();
         reboot();
@@ -1427,10 +1427,10 @@ void kernel_main(uint32_t magic, struct mbinfo *mbi) {
     mem_init(magic, mbi);
     sched_init();
     bar_fill(0x1F);
-    bar_put(1, "Freedom OS 1.4", 0x1F);
+    bar_put(1, "Freedom OS 1.5", 0x1F);
     fs_init();
     __asm__ volatile("sti");
-    puts("Freedom OS 1.4 booted. Type help.\n\n");
+    puts("Freedom OS 1.5 booted. Type help.\n\n");
     storage_init();
     net_init();
     if (net_if(IF_ETH)) { puts("Network: "); puts(net_if(IF_ETH)->model); puts(" (see help net)\n\n"); }

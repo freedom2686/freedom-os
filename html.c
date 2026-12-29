@@ -26,7 +26,7 @@ static const char latin1[65] = "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYTsaaaaaaaceeeeiiii
 static const char latin_a[129] = "AaAaAaCcCcCcCcDdDdEeEeEeEeEeGgGgGgGgHhHhIiIiIiIiIiIiJjKkkLlLlLlLlLlNnNnNnnNnOoOoOoOoRrRrRrSsSsSsSsTtTtTtUuUuUuUuUuUuWwYyYZzZzZzs";
 
 /* Шрифт має ASCII, кирилицю і кілька знаків. Решту замінюємо найближчим: рядок ASCII у out або сам символ */
-static uint32_t to_font(uint32_t cp, const char **s) {
+uint32_t to_font(uint32_t cp, const char **s) {
     *s = 0;
     if (cp < 0x7F) return cp;
     if (cp >= 0x410 && cp <= 0x44F) return cp;
@@ -68,9 +68,10 @@ static uint32_t to_font(uint32_t cp, const char **s) {
     }
     return 0;
 }
-static uint32_t put_u8(char *o, uint32_t cp) {
+uint32_t u8_put(char *o, uint32_t cp) {
     if (cp < 0x80) { o[0] = (char)cp; return 1; }
     if (cp < 0x800) { o[0] = (char)(0xC0 | (cp >> 6)); o[1] = (char)(0x80 | (cp & 63)); return 2; }
+    if (cp > 0xFFFF) { o[0] = (char)(0xF0 | ((cp >> 18) & 7)); o[1] = (char)(0x80 | ((cp >> 12) & 63)); o[2] = (char)(0x80 | ((cp >> 6) & 63)); o[3] = (char)(0x80 | (cp & 63)); return 4; }
     o[0] = (char)(0xE0 | (cp >> 12)); o[1] = (char)(0x80 | ((cp >> 6) & 63)); o[2] = (char)(0x80 | (cp & 63));
     return 3;
 }
@@ -134,7 +135,7 @@ static void emit(struct ps *z, uint32_t cp) {
     if (z->in_title) {
         cp = to_font(cp < 32 ? ' ' : cp, &s);
         if (s) { ks_cat(z->p->title, s, sizeof z->p->title); return; }
-        n = put_u8(b, cp); b[n] = 0;
+        n = u8_put(b, cp); b[n] = 0;
         uint32_t l = (uint32_t)strlen(z->p->title);
         if (l + n < sizeof z->p->title && !(cp == ' ' && (!l || z->p->title[l - 1] == ' '))) ks_cat(z->p->title, b, sizeof z->p->title);
         return;
@@ -146,7 +147,7 @@ static void emit(struct ps *z, uint32_t cp) {
     } else if (cp == ' ' || cp == '\n' || cp == '\t' || cp == '\r' || cp == '\f') { z->space = 1; return; }
     if (cp < 32) return;
     cp = to_font(cp, &s);
-    if (s) { n = (uint32_t)strlen(s); if (!n) return; } else { n = put_u8(b, cp); s = b; }
+    if (s) { n = (uint32_t)strlen(s); if (!n) return; } else { n = u8_put(b, cp); s = b; }
     if (z->space) {
         struct page *p = z->p;
         struct hrun *last = p->nruns ? &p->runs[p->nruns - 1] : 0;
@@ -170,7 +171,7 @@ static const struct { const char *name; uint16_t cp; } ents[] = {
     { "frac12", 0xBD }, { "larr", 0x2190 }, { "rarr", 0x2192 }, { "uarr", 0x2191 }, { "darr", 0x2193 }, { "ensp", 0x2002 }, { "emsp", 0x2003 },
     { "thinsp", 0x2009 }, { "shy", 0xAD }, { "zwnj", 0x200C }, { "zwj", 0x200D }, { "szlig", 0xDF }, { "aelig", 0xE6 }, { "oslash", 0xF8 },
 };
-static uint32_t entity(const uint8_t *s, uint32_t n, uint32_t *used) {      /* s після '&'; 0 = не сутність */
+uint32_t html_entity(const uint8_t *s, uint32_t n, uint32_t *used) {      /* s після '&'; 0 = не сутність */
     uint32_t k = 0, cp = 0;
     if (n > 1 && s[0] == '#') {
         int hex = (s[1] | 32) == 'x';
@@ -218,8 +219,8 @@ static int attr(const struct ps *z, uint32_t a, uint32_t end, const char *name, 
         uint8_t q = a < end && (s[a] == '"' || s[a] == '\'') ? s[a++] : 0;
         while (a < end && (q ? s[a] != q : s[a] > ' ')) {
             uint32_t used, cp = 0;
-            if (hit && s[a] == '&' && (cp = entity(s + a + 1, end - a - 1, &used))) {
-                char u[4]; uint32_t k = put_u8(u, cp > 0xFFFF ? '?' : cp);
+            if (hit && s[a] == '&' && (cp = html_entity(s + a + 1, end - a - 1, &used))) {
+                char u[4]; uint32_t k = u8_put(u, cp > 0xFFFF ? '?' : cp);
                 if (w + k < max) { memcpy(out + w, u, k); w += k; }
                 a += used + 1;
                 continue;
@@ -356,6 +357,19 @@ static int pick_charset(const uint8_t *s, uint32_t n, const char *hint) {
     return CS_UTF8;
 }
 
+/* Сторінка у будь-якому кодуванні -> UTF-8 (kmalloc, з нулем у кінці); 0 = немає пам'яті */
+char *html_to_utf8(const uint8_t *src, uint32_t n, const char *charset, uint32_t *len) {
+    struct ps z;
+    uint32_t w = 0, i = n >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF ? 3 : 0;
+    memset(&z, 0, sizeof z);
+    z.s = src; z.n = n; z.i = i; z.cs = pick_charset(src, n, charset);
+    char *o = kmalloc((z.cs == CS_UTF8 ? n : n * 3) + 4);      /* у UTF-8 помилковий байт стає '?', тож довшим не стане */
+    if (!o) return 0;
+    while (z.i < n) w += u8_put(o + w, next_cp(&z));
+    o[w] = 0; *len = w;
+    return o;
+}
+
 struct page *html_parse(const uint8_t *src, uint32_t n, const char *charset, int plain) {
     struct page *p = kmalloc(sizeof *p);
     if (!p) return 0;
@@ -371,7 +385,7 @@ struct page *html_parse(const uint8_t *src, uint32_t n, const char *charset, int
             if (d == '/' || d == '!' || d == '?' || ((d | 32) >= 'a' && (d | 32) <= 'z')) { z.i++; tag(&z); continue; }
         }
         if (!plain && c == '&') {
-            uint32_t used, cp = entity(src + z.i + 1, z.n - z.i - 1, &used);
+            uint32_t used, cp = html_entity(src + z.i + 1, z.n - z.i - 1, &used);
             if (cp) {
                 z.i += used + 1;
                 if (cp == 0xA0 && !z.in_title) { if (!z.brk && z.p->nruns) raw(&z, " ", 1); z.space = 0; } else emit(&z, cp);

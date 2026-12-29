@@ -259,7 +259,7 @@ static void icmp_rx(struct netif *nif, const uint8_t *smac, uint32_t src, const 
 }
 
 /* ================= TCP ================= */
-#define TCP_N 4
+#define TCP_N 8
 #define RXCAP 65536u
 #define TXCAP 4096u
 enum { TS_FREE, TS_SYN, TS_EST, TS_CLOSING };

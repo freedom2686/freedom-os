@@ -22,6 +22,9 @@ tests/test_asn1
 tests/test_x509
 tests/test_p384
 tests/test_roots
+tests/test_img
+tests/test_js
+tests/test_page
 
 # JetBrains IDE
 .idea/
