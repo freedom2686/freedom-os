@@ -135,31 +135,40 @@ Start the desktop (`gui`), open the menu and choose **Браузер**. Type an 
 or search words and press Enter. Arrows, PageUp/PageDown, Home/End, Space, the
 mouse wheel and the scrollbar scroll; F5 reloads; Backspace goes back.
 
-The **JS** button turns scripts off and on (and reloads the page). `about:log`
-shows messages and errors from the previous page's scripts. Search goes through
-[FrogFind](http://frogfind.com), a third-party service that sees the search
-terms (and, for pages opened via its reader fallback, the page itself — see the
-TLS section below for when that fallback is offered).
+The button next to the address switches the search engine: DuckDuckGo (the
+default), Bing or Google. Queries go to that third-party service. Google usually
+answers this browser with a CAPTCHA, which it cannot solve, so expect results
+only from the other two. The **JS** button turns scripts off and on (and reloads
+the page). `about:log` shows messages and errors from the previous page's
+scripts.
 
 Everything is written from scratch for this kernel:
 
 - **CSS** (`css.c`, `layout.c`): selectors, cascade, variables, `calc()`, media
-  queries, box model, floats, positioning, flexbox, grid, tables, lists,
-  background pictures
+  queries, `@supports`, box model, floats, positioning, flexbox, grid, tables,
+  lists, `::before`/`::after`
+- **Drawing** (`paint.c`, `raster.c`, `text.c`): smooth proportional text at any
+  size, rounded corners, shadows, gradients, transparency, `object-fit`
 - **JavaScript** (`js*.c`, `jslib.js`): most of ES2017 plus common newer syntax
   (classes with private fields, `async`/`await`, generators, `?.`, `??`), a
   garbage collector, the DOM, events, timers, `fetch`. jQuery, React 18, Vue 2,
   Preact, Lodash, D3, Bootstrap and Moment were tried and work
-- **Pictures** (`img.c`): PNG, JPEG (including progressive), GIF (animated), BMP
-- Forms that use GET
+- **Pictures** (`img.c`, `webp.c`, `svg.c`): PNG, JPEG (including progressive),
+  GIF (animated), BMP, ICO, WebP (first frame only) and SVG (no text, filters or
+  masks)
+- GET and POST forms, and **cookies** (`cookie.c`): kept in memory until shutdown
+  and never sent to, or accepted from, other sites embedded in a page
 
-Not supported: video and sound, SVG, WebP and AVIF, web fonts (there is one
-8x16 font, drawn at whole-number sizes), JavaScript modules (`import`/`export`),
-`<canvas>`, POST forms, cookies sent to servers (so no logging in), rounded
-corners, shadows, CSS animations, `:hover`, `::before`/`::after`. Large modern
-sites are usually readable but look simplified. Limits per page: 4 MB per file,
-80 pictures, 48 scripts; a script that runs for 10 seconds without a pause is
-stopped, and so are all scripts of a page that runs out of memory.
+The fonts are cut-down copies of Roboto and DejaVu Sans Mono; see
+`fonts/README.txt` for their licences.
+
+Not supported: video and sound, AVIF, web fonts and icon fonts, JavaScript
+modules (`import`/`export`), `<canvas>`, CSS animations (only their final state
+is shown), `:hover`, scrolling inside a page element, file uploads. Sites built
+entirely on modules stay partly empty. Limits per page: 4 MB per file, 240
+pictures, 48 scripts; a script that runs for 10 seconds without a pause is
+stopped, and so are all scripts of a page that runs out of memory. 512 MB of RAM
+is recommended for large sites.
 
 **Security.** The browser runs inside the kernel (ring 0), so there is no
 sandbox: a memory bug in the page, picture or script code could be used by a
@@ -178,12 +187,11 @@ anything sensitive.
 
 What it supports:
 
-- Key exchange: ECDHE with X25519 only (RFC 7748) — no RSA key exchange, no
-  P-256/P-384 ECDHE, no TLS 1.3
+- Key exchange: ECDHE with X25519 (RFC 7748) or P-256 — no RSA key exchange, no
+  TLS 1.3. The P-256 code is not constant-time; its keys are used once
 - Cipher: AES-128-GCM only — no CBC, no ChaCha20, no AES-256
 - Certificates: RSA or ECDSA (P-256 or P-384) public keys, signed with
-  SHA-256 or SHA-384 (matching the real-world convention of SHA-256 with
-  P-256 and SHA-384 with P-384) — RSA-PSS and other curves are rejected
+  SHA-256 or SHA-384 in any combination — RSA-PSS and other curves are rejected
 - A chain of up to 6 certificates is validated up to one of about two dozen
   embedded root CAs (`roots.c`): ISRG/Let's Encrypt (including its newer
   "Root YR"/"Root YE" generation, fetched directly since it predates the
@@ -201,17 +209,8 @@ What it supports:
 
 Tested end to end (real handshake, real certificate chain, real page) against
 `example.com`, `www.debian.org`, `www.google.com`, `www.apple.com`,
-`www.amazon.com`, `www.microsoft.com` and `www.python.org`. A few sites behind
-some CDNs (Wikipedia and GitHub, both via Fastly, were the ones found) reject
-the handshake outright before sending anything back — most likely TLS
-fingerprinting aimed at blocking non-browser clients, not a protocol problem
-with this implementation; adding support for real HTTPS sites is not a
-closed-ended improvement, more coverage is possible with more effort.
-
-For an `https://` page this implementation can't open, the browser offers a
-text-only fallback through FrogFind — which fetches over its own (real)
-HTTPS, so in that case FrogFind, not just the target site, sees the address
-and the page content.
+`www.amazon.com`, `www.microsoft.com`, `www.python.org`, Wikipedia, GitHub,
+YouTube, BBC, Reddit and about a dozen Ukrainian sites.
 
 ## Wi-Fi: what works and what doesn't
 
@@ -307,7 +306,7 @@ net.c / net.h            network stack: ARP, IPv4, ICMP, UDP, DHCP, DNS, TCP
 wifi.c, wifi_sim.c       Wi-Fi client and the simulated access points
 crypto.c                 SHA-1/256/384, HMAC, PBKDF2, AES (+GCM/CCM), TLS PRF
 bignum.c, x25519.c       big-integer math (RSA/ECDSA), X25519 (ECDHE)
-p256.c, rsa.c            ECDSA (P-256/P-384) and RSA (PKCS#1 v1.5) signature verification
+p256.c, rsa.c            ECDSA (P-256/P-384) and RSA (PKCS#1 v1.5) signature checks, P-256 ECDHE
 asn1.c, x509.c           DER parser and X.509 certificate chain validation
 roots.c, roots_data.h    embedded trusted root CA certificates
 rtc.c                    CMOS real-time clock (for certificate expiry checks)
@@ -316,7 +315,9 @@ http.c, html.c           HTTP/HTTPS client, HTML parser and text layout
 browser.c, netui.c       browser window, network window
 page.c                   a live page: load order, events, forms, scripts <-> window
 dom.c, css.c, layout.c   HTML tree, style sheets, layout into a list of things to draw
-img.c, inflate.c         picture decoders, DEFLATE and gzip
+img.c, webp.c, svg.c      picture decoders; vp8_tab.h holds the VP8 tables (tools/vp8tab.py)
+paint.c, raster.c, text.c drawing a laid-out page, anti-aliased shapes, TrueType fonts (fonts/)
+inflate.c, cookie.c       DEFLATE and gzip; cookies
 js.c, jsparse.c          JavaScript: values, garbage collector, execution; parser
 jslib.c, jsregex.c       built-in objects, regular expressions
 jsdom.c, jslib.js        script access to the page; the part of the library written in JavaScript

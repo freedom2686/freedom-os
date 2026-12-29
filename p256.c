@@ -1,8 +1,8 @@
 /* Точки в проєктивних координатах Якобі (X,Y,Z) ~ афінні (X/Z^2, Y/Z^3): це дозволяє додавати й подвоювати
  * точки без модулярного обернення на кожному кроці - воно потрібне лише раз, у кінці. Формули - стандартні
  * (explicit-formulas database: dbl-2001-b для a=-3, add-2007-bl) і однакові для P-256 і P-384 (в обох a=-3) -
- * тож усе параметризовано кривою (p, n, b, базова точка, кількість 32-бітних слів), код один. Лише перевірка
- * підписів - без ECDH, тож сталість часу виконання не потрібна. */
+ * тож усе параметризовано кривою (p, n, b, базова точка, кількість 32-бітних слів), код один. Час виконання не
+ * сталий: для перевірки підписів це байдуже, а ключі ECDH одноразові. */
 #include "p256.h"
 #include "bignum.h"
 
@@ -148,4 +148,19 @@ int p256_verify(const uint8_t qx[32], const uint8_t qy[32], const uint8_t hash[3
 }
 int p384_verify(const uint8_t qx[48], const uint8_t qy[48], const uint8_t hash[48], const uint8_t r[48], const uint8_t s[48]) {
     return ecc_verify(&CURVE_P384, qx, qy, hash, r, s);
+}
+int p256_mul(uint8_t ox[32], uint8_t oy[32], const uint8_t kb[32], const uint8_t *px, const uint8_t *py) {
+    const struct curve *c = &CURVE_P256;
+    uint32_t k[P384_WORDS], zi[P384_WORDS], z2[P384_WORDS], x[P384_WORDS], y[P384_WORDS];
+    struct jpoint p, r;
+    bn_from_be(k, kb, 32, 8);
+    if (bn_is_zero(k, 8) || bn_cmp(k, c->n, 8) >= 0) return 0;
+    for (int i = 0; i < 8; i++) { p.x[i] = c->gx[i]; p.y[i] = c->gy[i]; p.z[i] = i == 0; }
+    if (px) { bn_from_be(p.x, px, 32, 8); bn_from_be(p.y, py, 32, 8); if (!on_curve(c, p.x, p.y)) return 0; }      /* чужа точка поза кривою видала б біти ключа */
+    jac_mul(c, &r, &p, k, 256);
+    if (jac_is_infinity(c, &r)) return 0;
+    bn_modinv(zi, r.z, c->p, 8);
+    sqrm(c, z2, zi); mulm(c, x, r.x, z2); mulm(c, z2, z2, zi); mulm(c, y, r.y, z2);
+    bn_to_be(ox, 32, x, 8); bn_to_be(oy, 32, y, 8);
+    return 1;
 }

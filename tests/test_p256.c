@@ -29,6 +29,15 @@ int main(void) {
     memset(bx, 0, 32); bx[31] = 1; memset(by, 0, 32); by[31] = 2;
     CHECK(p256_verify(bx, by, h, r, s) == 0);
 
+    /* ECDH: вектор NIST CAVS (KAS ECC CDH, P-256, COUNT = 0) */
+    uint8_t d[32], ox[32], oy[32], ex[32];
+    hex("7d7dc5f71eb29ddaf80d6214632eeae03d9058af1fb6d22ed80badb62bc1a534", d);
+    hex("700c48f77f56584c5cc632ca65640db91b6bacce3a4df6b42ce7cc838833d287", bx); hex("db71e509e3fd9b060ddb20ba5c51dcc5948d46fbf640dfe0441782cab85fa4ac", by);
+    CHECK(p256_mul(ox, oy, d, bx, by) == 1); hex("46fc62106420ff012e54a434fbdd2d25ccc5852060561e68040dd7778997bd7b", ex); CHECK(!memcmp(ox, ex, 32));
+    CHECK(p256_mul(ox, oy, d, 0, 0) == 1); hex("ead218590119e8876b29146ff89ca61770c4edbbf97d38ce385ed281d8a6b230", ex); CHECK(!memcmp(ox, ex, 32));
+    by[31] ^= 1; CHECK(p256_mul(ox, oy, d, bx, by) == 0);                         /* точка поза кривою */
+    memset(d, 0, 32); CHECK(p256_mul(ox, oy, d, 0, 0) == 0); memset(d, 0xFF, 32); CHECK(p256_mul(ox, oy, d, 0, 0) == 0);
+
     printf("p256 ok\n");
     return 0;
 }

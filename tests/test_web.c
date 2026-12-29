@@ -6,6 +6,7 @@
 #include "../html.h"
 #include "../net.h"
 #include "../mem.h"
+#include "../cookie.h"
 
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); exit(1); } } while (0)
 
@@ -13,10 +14,10 @@ void *kmalloc(uint32_t n) { return malloc(n); }
 void kfree(void *p) { free(p); }
 
 /* "сервер": віддає resp порціями по 7 байт; кожне tcp_open бере наступну відповідь */
-static const char *resp[12]; static int opened, chop, nresp, cur = -1; static uint32_t pos; static char asked[2048];
+static const char *resp[12]; static int opened, chop, nresp, cur = -1; static uint32_t pos; static char asked[16384]; static uint32_t askn;
 int net_resolve(const char *h, uint32_t *ip, volatile int *a) { (void)h; (void)a; *ip = 1; return 0; }
-int tcp_open(uint32_t ip, uint16_t p, volatile int *a) { (void)ip; (void)p; (void)a; pos = 0; opened++; return ++cur < nresp ? 0 : NET_EREFUSED; }
-int tcp_send(int c, const void *d, uint32_t n) { (void)c; CHECK(n < sizeof asked); memcpy(asked, d, n); asked[n] = 0; return 0; }
+int tcp_open(uint32_t ip, uint16_t p, volatile int *a) { (void)ip; (void)p; (void)a; pos = 0; askn = 0; opened++; return ++cur < nresp ? 0 : NET_EREFUSED; }
+int tcp_send(int c, const void *d, uint32_t n) { (void)c; if (n > 4 && (!memcmp(d, "GET ", 4) || !memcmp(d, "POST", 4))) askn = 0; CHECK(askn + n < sizeof asked); memcpy(asked + askn, d, n); askn += n; asked[askn] = 0; return 0; }      /* заголовки й тіло можуть іти окремо */
 int tcp_recv(int c, void *b, uint32_t max, uint32_t t, volatile int *a) {
     (void)c; (void)t; (void)a;
     uint32_t n = (uint32_t)strlen(resp[cur]) - pos;
@@ -59,7 +60,8 @@ static void urls(void) {
 
 static int keep;
 uint32_t sched_now(void) { return 5; }
-static int get(const char *url, struct http_resp *r) { struct http_progress p = { 0, 0, 0, keep }; cur = -1; return http_get(url, r, &p); }
+uint32_t rtc_now_unix(void) { return 1798588800; }                 /* 2026-12-30 */
+static int get(const char *url, struct http_resp *r) { struct http_progress p = { 0, 0, 0, keep, 0 }; cur = -1; return http_get(url, r, &p); }
 static void http(void) {
     struct http_resp r;
     nresp = 1;
@@ -92,13 +94,40 @@ static void http(void) {
     keep = chop = 1; opened = 0; nresp = 1;
     resp[0] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\none\r\n0\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\ntwo";
     CHECK(!get("http://k/", &r) && r.len == 3 && !memcmp(r.body, "one", 3) && strstr(asked, "keep-alive")); http_free(&r);
-    struct http_progress p = { 0, 0, 0, 1 };
+    struct http_progress p = { 0, 0, 0, 1, 0 };
     CHECK(!http_get("http://k/2", &r, &p) && r.len == 3 && !memcmp(r.body, "two", 3) && opened == 1); http_free(&r);
     resp[0] = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nA"; CHECK(!get("http://k/", &r) && opened == 2); http_free(&r);
     nresp = 2; resp[1] = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nB";          /* старе з'єднання вже закрите: має відкритись нове */
     CHECK(!http_get("http://k/", &r, &p) && r.body[0] == 'B' && opened == 3); http_free(&r);
     http_idle_close(); keep = chop = 0;
     printf("http ok\n");
+}
+
+static const char *jar(const char *url, int script) { static char o[9000]; struct url u; CHECK(!url_parse(url, &u)); cookie_get(&u, script, rtc_now_unix(), o, sizeof o); return o; }
+static void put(const char *url, const char *v, int script) { struct url u; CHECK(!url_parse(url, &u)); cookie_set(&u, v, (uint32_t)strlen(v), script, rtc_now_unix()); }
+static void cookies(void) {
+    put("https://www.shop.com.ua/a/b", "id=1; Path=/; Secure; HttpOnly", 0); put("https://www.shop.com.ua/a/b", "t = x y ", 0); put("https://www.shop.com.ua/", "all=2; domain=.shop.com.ua", 0);
+    CHECK(!strcmp(jar("https://www.shop.com.ua/a/c", 0), "all=2; t=x y; id=1")); CHECK(!strcmp(jar("https://www.shop.com.ua/", 0), "all=2; id=1")); CHECK(!strcmp(jar("https://m.shop.com.ua/", 0), "all=2")); CHECK(!strcmp(jar("https://www.shop.com.ua/", 1), "all=2"));
+    CHECK(!strcmp(jar("http://www.shop.com.ua/", 0), "all=2") && !*jar("https://evilshop.com.ua/", 0) && !*jar("https://other.com.ua/", 0));
+    put("https://www.shop.com.ua/", "s=1; domain=com.ua", 0); put("https://a.com/", "s=1; domain=b.com", 0); put("https://a.github.io/", "s=1; domain=github.io", 0); CHECK(!*jar("https://other.com.ua/", 0) && !*jar("https://b.com/", 0) && !*jar("https://b.github.io/", 0));
+    put("http://www.shop.com.ua/", "id=evil; path=/", 0); put("https://www.shop.com.ua/", "id=js; path=/", 1); CHECK(strstr(jar("https://www.shop.com.ua/", 0), "id=1"));      /* Secure і HttpOnly не підмінити */
+    put("https://www.shop.com.ua/", "all=; domain=shop.com.ua; max-age=0", 0); put("https://www.shop.com.ua/", "old=1; expires=Wed, 21 Oct 2015 07:28:00 GMT", 0); put("https://www.shop.com.ua/", "new=1; expires=Wed, 21-Oct-2037 07:28:00 GMT", 0);
+    CHECK(!strcmp(jar("https://www.shop.com.ua/", 0), "new=1; id=1")); put("https://x.y/", "a=b\r\nEvil: 1", 0); put("https://x.y/", "__Host-a=1; Secure; path=/; domain=x.y", 0); put("https://x.y/", "noequals", 0); CHECK(!*jar("https://x.y/", 0));
+    CHECK(cookie_same_site("www.a.com.ua", "b.a.com.ua") && !cookie_same_site("a.com.ua", "b.com.ua") && cookie_same_site("a.com", "x.a.com") && !cookie_same_site("10.0.0.1", "11.0.0.1"));
+    for (int i = 0; i < 1000; i++) { char v[80]; sprintf(v, "c%d=%d", i, i); put(i % 2 ? "http://many.com/" : "http://few.org/", v, 0); } CHECK(cookie_count() < 200 && strstr(jar("https://www.shop.com.ua/", 0), "id=1"));
+    cookie_clear(); CHECK(!cookie_count());
+    /* у запитах: Set-Cookie, переадресація після POST, чужі сайти */
+    struct http_resp r; struct http_progress p = { 0, 0, 0, 0, 1 };
+    cur = -1; nresp = 2; resp[0] = "HTTP/1.1 303 See Other\r\nSet-Cookie: s=42; Path=/\r\nset-cookie: k=v\r\nLocation: /in\r\n\r\n"; resp[1] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    CHECK(!http_request("http://my.site/login", "application/x-www-form-urlencoded\na=1&b=2", "http://my.site/form?x", &r, &p) && r.len == 2); http_free(&r);
+    CHECK(strstr(asked, "GET /in ") == asked && strstr(asked, "\r\nCookie: k=v; s=42\r\n") && !strstr(asked, "a=1"));
+    cur = -1; nresp = 1; resp[0] = "HTTP/1.1 200 OK\r\nSet-Cookie: spy=1\r\nContent-Length: 0\r\n\r\n";
+    CHECK(!http_request("http://my.site/p", "text/plain\nbody\nline", "http://my.site/form?x", &r, &p)); http_free(&r); CHECK(strstr(asked, "POST /p ") == asked && strstr(asked, "Content-Type: text/plain\r\nContent-Length: 9\r\nOrigin: http://my.site\r\n") && strstr(asked, "\r\n\r\nbody\nline"));
+    cur = -1; CHECK(!http_request("http://my.site/p", 0, "http://evil.com/", &r, &p)); http_free(&r); CHECK(!strstr(asked, "Cookie:"));
+    int c = cookie_count(); cur = -1; CHECK(!http_request("http://ads.net/", 0, "http://my.site/", &r, &p)); http_free(&r); CHECK(cookie_count() == c);
+    for (int i = 0; i < 20000; i++) { char v[60]; int n = rand() % 59; for (int k = 0; k < n; k++) v[k] = "a=; ,domainpthexrsmg-0123:./\"D"[rand() % 31]; v[n] = 0; put("http://f.uz.ua/x/y?z", v, rand() % 2); }
+    cookie_clear();
+    printf("cookies, POST ok\n");
 }
 
 /* сторінка -> текст: '|' новий рядок, '||' абзац, {посилання} */
@@ -191,4 +220,4 @@ static void fuzz(void) {
     printf("fuzz ok\n");
 }
 
-int main(void) { srand(3); urls(); http(); html(); fuzz(); return 0; }
+int main(void) { srand(3); urls(); http(); cookies(); html(); fuzz(); return 0; }

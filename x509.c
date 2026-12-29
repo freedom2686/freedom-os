@@ -200,6 +200,19 @@ static int int_to_fixed(const struct asn1 *a, uint8_t *out, uint32_t nbytes) {
     return 1;
 }
 
+int x509_ecdsa_verify(const struct x509_pubkey *pub, const uint8_t *hash, uint32_t hlen, const uint8_t *sig, uint32_t slen) {
+    uint32_t nb = pub->type == X509_KEY_P256 ? 32 : pub->type == X509_KEY_P384 ? 48 : 0;
+    struct asn1 seq, r, sv;
+    const uint8_t *p = sig, *end = sig + slen;
+    uint8_t rb[48], sb[48], h[48];
+    if (!nb || !asn1_next(&p, end, &seq) || seq.tag != ASN1_SEQ) return 0;
+    const uint8_t *q = seq.data, *qend = seq.data + seq.len;
+    if (!asn1_next(&q, qend, &r) || r.tag != ASN1_INT || !int_to_fixed(&r, rb, nb)) return 0;
+    if (!asn1_next(&q, qend, &sv) || sv.tag != ASN1_INT || !int_to_fixed(&sv, sb, nb)) return 0;
+    memset(h, 0, sizeof h);                             /* довший хеш обрізаємо справа, коротший доповнюємо нулями зліва */
+    if (hlen >= nb) memcpy(h, hash, nb); else memcpy(h + nb - hlen, hash, hlen);
+    return nb == 32 ? p256_verify(pub->ec_x, pub->ec_y, h, rb, sb) : p384_verify(pub->ec_x, pub->ec_y, h, rb, sb);
+}
 int x509_verify_signature(const struct x509_cert *subj, const struct x509_pubkey *issuer_pub) {
     uint8_t hash256[32], hash384[48];
     struct sha256 s2; struct sha384 s3;
@@ -213,20 +226,7 @@ int x509_verify_signature(const struct x509_cert *subj, const struct x509_pubkey
         return rsa_pkcs1_verify_sha384(issuer_pub->rsa_n, issuer_pub->rsa_nlen, issuer_pub->rsa_e, subj->sig, subj->sig_len, hash384);
     }
     if (subj->sig_alg == X509_ECDSA_SHA256 || subj->sig_alg == X509_ECDSA_SHA384) {
-        /* у реальних CA SHA-256 йде з P-256, SHA-384 - з P-384 (FIPS 186-4: хеш обрізають до розміру порядку
-         * кривої); інших поєднань не підтримуємо - на практиці вони й не трапляються. */
-        if (subj->sig_alg == X509_ECDSA_SHA256 && issuer_pub->type != X509_KEY_P256) return 0;
-        if (subj->sig_alg == X509_ECDSA_SHA384 && issuer_pub->type != X509_KEY_P384) return 0;
-        uint32_t nbytes = subj->sig_alg == X509_ECDSA_SHA256 ? 32u : 48u;
-        struct asn1 seq, r, sv;
-        const uint8_t *p = subj->sig, *end = subj->sig + subj->sig_len;
-        uint8_t rb[48], sb[48];
-        if (!asn1_next(&p, end, &seq) || seq.tag != ASN1_SEQ) return 0;
-        const uint8_t *q = seq.data, *qend = seq.data + seq.len;
-        if (!asn1_next(&q, qend, &r) || r.tag != ASN1_INT || !int_to_fixed(&r, rb, nbytes)) return 0;
-        if (!asn1_next(&q, qend, &sv) || sv.tag != ASN1_INT || !int_to_fixed(&sv, sb, nbytes)) return 0;
-        if (nbytes == 32) return p256_verify(issuer_pub->ec_x, issuer_pub->ec_y, hash256, rb, sb);
-        return p384_verify(issuer_pub->ec_x, issuer_pub->ec_y, hash384, rb, sb);
+        return subj->sig_alg == X509_ECDSA_SHA256 ? x509_ecdsa_verify(issuer_pub, hash256, 32, subj->sig, subj->sig_len) : x509_ecdsa_verify(issuer_pub, hash384, 48, subj->sig, subj->sig_len);
     }
     return 0;
 }

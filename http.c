@@ -1,8 +1,10 @@
-/* HTTP/1.1 клієнт: лише GET, переадресації, chunked, gzip. HTTPS - через tls.c (TLS 1.2, ECDHE+AES-GCM). */
+/* HTTP/1.1 клієнт: GET і POST, переадресації, cookies, chunked, gzip. HTTPS - через tls.c (TLS 1.2, ECDHE+AES-GCM). */
 #include "http.h"
 #include "net.h"
 #include "tls.h"
 #include "inflate.h"
+#include "cookie.h"
+#include "rtc.h"
 #include "sched.h"
 #include "klib.h"
 #include "mem.h"
@@ -164,12 +166,14 @@ static void conn_keep(const struct url *u, int c) {
 }
 void http_idle_close(void) { for (int i = 0; i < KEEP_N; i++) if (idle[i].used) { idle[i].used = 0; conn_close(idle[i].https, idle[i].c); } }
 
-static int fetch(const struct url *u, struct http_resp *r, struct http_progress *p, uint32_t *total) {
-    static const char hdrs[] = "User-Agent: Mozilla/5.0 (FreedomOS; x86_64) FreedomOS/1.5\r\n"
-                               "Accept: text/html, text/css, application/javascript, image/png, image/jpeg, image/gif, */*;q=0.1\r\n"
+#define COOKIES 8192u
+#define REQ (URL_MAX * 2 + 1024 + COOKIES)
+static int fetch(const struct url *u, const char *post, const char *page, int jar, struct http_resp *r, struct http_progress *p, uint32_t *total) {
+    static const char hdrs[] = "User-Agent: Mozilla/5.0 (FreedomOS; x86_64) FreedomOS/1.6\r\n"
+                               "Accept: text/html, application/xhtml+xml, text/css, application/javascript, image/webp, image/png, image/jpeg, image/gif, image/svg+xml, */*;q=0.5\r\n"
                                "Accept-Encoding: gzip\r\nAccept-Language: uk, en;q=0.8\r\nConnection: ";
     uint32_t ip, cap = 32768, n = 0;
-    int e = 0, c = p->keep ? conn_take(u) : -1, reused = c >= 0, done = 0, keep = 0;
+    int e = 0, c = p->keep && !post ? conn_take(u) : -1, reused = c >= 0, done = 0, keep = 0;
 again:
     if (c < 0) {
         p->stage = 1;
@@ -180,15 +184,37 @@ again:
         if (c < 0) return c;
     }
     p->stage = 3;
-    char *req = kmalloc(URL_MAX + 640);
+    char *req = kmalloc(REQ);
     if (!r->buf) r->buf = kmalloc(cap);
     if (!req || !r->buf) { kfree(req); conn_close(u->https, c); return NET_ENOMEM; }
-    ks_cpy(req, "GET ", URL_MAX + 640); ks_cat(req, u->path, URL_MAX + 640);
-    ks_cat(req, " HTTP/1.1\r\nHost: ", URL_MAX + 640); ks_cat(req, u->host, URL_MAX + 640);
-    if (u->port != (u->https ? 443u : 80u)) { ks_cat(req, ":", URL_MAX + 640); ks_catu(req, u->port, URL_MAX + 640); }
-    ks_cat(req, "\r\n", URL_MAX + 640); ks_cat(req, hdrs, URL_MAX + 640); ks_cat(req, p->keep ? "keep-alive\r\n\r\n" : "close\r\n\r\n", URL_MAX + 640);
+    ks_cpy(req, post ? "POST " : "GET ", REQ); ks_cat(req, u->path, REQ);
+    ks_cat(req, " HTTP/1.1\r\nHost: ", REQ); ks_cat(req, u->host, REQ);
+    if (u->port != (u->https ? 443u : 80u)) { ks_cat(req, ":", REQ); ks_catu(req, u->port, REQ); }
+    ks_cat(req, "\r\n", REQ);
+    const char *body = post; uint32_t bn = 0;
+    if (post) {
+        uint32_t k = (uint32_t)strlen(req), sl = 0;
+        ks_cat(req, "Content-Type: ", REQ); k += 14;
+        while (*body && *body != '\n') { if (k + 1 < REQ && (uint8_t)*body >= 32) req[k++] = *body; body++; }
+        req[k] = 0;
+        if (*body) body++;
+        bn = (uint32_t)strlen(body);
+        ks_cat(req, "\r\nContent-Length: ", REQ); ks_catu(req, bn, REQ);
+        ks_cat(req, "\r\nOrigin: ", REQ);                    /* сайти перевіряють, звідки прийшла форма */
+        k = (uint32_t)strlen(req);
+        for (const char *q = page ? page : "null"; *q && !(*q == '/' && ++sl == 3) && k + 1 < REQ; q++) req[k++] = *q;
+        req[k] = 0;
+        ks_cat(req, "\r\n", REQ);
+    }
+    if (jar) {
+        uint32_t k = (uint32_t)strlen(req);
+        cookie_get(u, 0, rtc_now_unix(), req + k + 8, COOKIES - 16);
+        if (req[k + 8]) { memcpy(req + k, "Cookie: ", 8); ks_cat(req, "\r\n", REQ); } else req[k] = 0;
+    }
+    ks_cat(req, hdrs, REQ); ks_cat(req, p->keep ? "keep-alive\r\n\r\n" : "close\r\n\r\n", REQ);
     uint32_t reqlen = (uint32_t)strlen(req);
     e = u->https ? tls_send(c, req, reqlen) : tcp_send(c, req, reqlen);
+    if (!e && bn) e = u->https ? tls_send(c, body, bn) : tcp_send(c, body, bn);
     kfree(req);
     while (!e) {
         if (n == cap) {
@@ -214,9 +240,20 @@ again:
     return e;
 }
 
-int http_get(const char *url, struct http_resp *r, struct http_progress *p) {
+static void take_cookies(const struct url *u, const struct http_resp *r) {      /* усі рядки Set-Cookie відповіді */
+    uint32_t n = (uint32_t)(r->body - r->buf);
+    for (uint32_t i = 0; i < n;) {
+        uint32_t e = line_end(r->buf, i, n), k = e;
+        if (k > i && r->buf[k - 1] == '\r') k--;
+        if (k - i > 11 && ks_ieqn((const char *)r->buf + i, "set-cookie:", 11)) cookie_set(u, (const char *)r->buf + i + 11, k - i - 11, 0, rtc_now_unix());
+        i = e + 1;
+    }
+}
+int http_get(const char *url, struct http_resp *r, struct http_progress *p) { return http_request(url, 0, 0, r, p); }
+int http_request(const char *url, const char *post, const char *page, struct http_resp *r, struct http_progress *p) {
     memset(r, 0, sizeof *r);
-    struct url *u = kmalloc(sizeof *u);
+    struct url *u = kmalloc(sizeof *u), *from = page ? kmalloc(sizeof *from) : 0;
+    if (from && url_parse(page, from)) from->host[0] = 0;
     char *loc = kmalloc(URL_MAX), *next = kmalloc(URL_MAX);
     int e = u && loc && next ? 0 : NET_ENOMEM;
     ks_cpy(r->url, url, sizeof r->url);
@@ -225,13 +262,16 @@ int http_get(const char *url, struct http_resp *r, struct http_progress *p) {
         p->bytes = 0;
         if (hop > 8) { e = HTTP_EREDIR; break; }
         e = url_parse(r->url, u);
-        if (!e) e = fetch(u, r, p, &total);
+        int jar = !e && p->jar && (!page || (from && cookie_same_site(from->host, u->host)));
+        if (!e) e = fetch(u, post, page, jar, r, p, &total);
         if (!e) e = http_parse(r, total, loc);
         if (e) break;
+        if (jar) take_cookies(u, r);
         if (r->status < 300 || r->status > 308 || r->status == 304 || !loc[0]) break;
         e = url_join(r->url, loc, next);
         if (e) break;
         ks_cpy(r->url, next, sizeof r->url);
+        if (r->status <= 303) post = 0;                      /* форму прийнято: далі звичайний GET */
         kfree(r->buf); r->buf = r->body = 0; r->len = 0;
     }
     if (!e && r->gzip && r->len) {
@@ -240,7 +280,7 @@ int http_get(const char *url, struct http_resp *r, struct http_progress *p) {
         if (o) { kfree(r->buf); r->buf = r->body = o; r->len = n; } else e = HTTP_EPROTO;
     }
     if (e) http_free(r);
-    kfree(u); kfree(loc); kfree(next);
+    kfree(u); kfree(from); kfree(loc); kfree(next);
     return e;
 }
 void http_free(struct http_resp *r) { kfree(r->buf); r->buf = r->body = 0; r->len = 0; }

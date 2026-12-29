@@ -36,5 +36,7 @@ struct x509_cert {
 int x509_parse(const uint8_t *der, uint32_t len, struct x509_cert *out);          /* 1 = ok */
 int x509_time_check(uint8_t tag, const uint8_t *s, uint32_t n, int64_t now, int after);  /* after: 0=notBefore,1=notAfter; 1=ok */
 int x509_verify_signature(const struct x509_cert *subj, const struct x509_pubkey *issuer_pub);
+/* Підпис ECDSA (DER) ключем P-256 або P-384; хеш - 32 чи 48 байтів, крива від нього не залежить (FIPS 186-4) */
+int x509_ecdsa_verify(const struct x509_pubkey *pub, const uint8_t *hash, uint32_t hlen, const uint8_t *sig, uint32_t slen);
 int x509_hostname_match(const struct x509_cert *c, const char *host);
 #endif

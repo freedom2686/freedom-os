@@ -182,7 +182,7 @@ static int do_handshake(struct tls_conn *c, const char *hostname, uint32_t timeo
     uint8_t *extlen_pos = p; p += 2;
     put16(p, 0x0000); p += 2; put16(p, 5 + hlen); p += 2;    /* server_name */
     put16(p, hlen + 3); p += 2; *p++ = 0; put16(p, hlen); p += 2; memcpy(p, hostname, hlen); p += hlen;
-    put16(p, 0x000A); p += 2; put16(p, 4); p += 2; put16(p, 2); p += 2; put16(p, 0x001D); p += 2;  /* supported_groups: x25519 */
+    put16(p, 0x000A); p += 2; put16(p, 6); p += 2; put16(p, 4); p += 2; put16(p, 0x001D); p += 2; put16(p, 0x0017); p += 2;  /* supported_groups: x25519, P-256 (без неї сервери з ключем P-256 відмовляють) */
     put16(p, 0x000B); p += 2; put16(p, 2); p += 2; *p++ = 1; *p++ = 0;         /* ec_point_formats: uncompressed */
     put16(p, 0x000D); p += 2; put16(p, 10); p += 2; put16(p, 8); p += 2;       /* signature_algorithms */
     put16(p, HS_SIG_ECDSA256); p += 2; put16(p, HS_SIG_RSA256); p += 2;
@@ -256,17 +256,18 @@ static int do_handshake(struct tls_conn *c, const char *hostname, uint32_t timeo
     /* ---- ServerKeyExchange ---- */
     r = hs_read_msg(c, 12, msg, &mlen, sizeof c->msg, timeout, abort);
     if (r) return r;
-    if (mlen < 4 || msg[0] != 3 || get16(msg + 1) != 0x001D) return TLS_EPROTO;   /* named_curve x25519 */
-    uint32_t publen = msg[3];
-    if (publen != 32 || 4 + 32 + 2 + 2 > mlen) return TLS_EPROTO;
+    if (mlen < 4 || msg[0] != 3) return TLS_EPROTO;           /* named_curve */
+    uint32_t group = get16(msg + 1), publen = msg[3];
+    int p256 = group == 0x0017;
+    if ((!p256 && group != 0x001D) || publen != (p256 ? 65u : 32u) || 4 + publen + 2 + 2 > mlen || (p256 && msg[4] != 4)) return TLS_EPROTO;
     const uint8_t *srvpub = msg + 4;
-    uint32_t signed_len = 4 + 32;
+    uint32_t signed_len = 4 + publen;
     uint32_t sigalg = get16(msg + signed_len);
     uint32_t siglen;
     const uint8_t *sig;
     if (!read_u16_prefixed(msg, mlen, signed_len + 2, &sig, &siglen)) return TLS_EPROTO;
     if (signed_len + 2 + 2 + siglen != mlen) return TLS_EPROTO;
-    uint8_t signed_buf[32 + 32 + 4 + 32], *sp = signed_buf;   /* crandom + srandom + ECParameters(3) + point_len(1) + point(32) */
+    uint8_t signed_buf[32 + 32 + 4 + 65], *sp = signed_buf;   /* crandom + srandom + ECParameters(3) + point_len(1) + point */
     memcpy(sp, crandom, 32); sp += 32; memcpy(sp, srandom, 32); sp += 32; memcpy(sp, msg, signed_len); sp += signed_len;
     uint32_t sblen = (uint32_t)(sp - signed_buf);
     uint8_t h256[32], h384[48];
@@ -278,36 +279,11 @@ static int do_handshake(struct tls_conn *c, const char *hostname, uint32_t timeo
         sigok = rsa_pkcs1_verify_sha256(chain[0].pub.rsa_n, chain[0].pub.rsa_nlen, chain[0].pub.rsa_e, sig, siglen, h256);
     else if (sigalg == HS_SIG_RSA384 && want_rsa)
         sigok = rsa_pkcs1_verify_sha384(chain[0].pub.rsa_n, chain[0].pub.rsa_nlen, chain[0].pub.rsa_e, sig, siglen, h384);
-    else if (sigalg == HS_SIG_ECDSA256 && !want_rsa && chain[0].pub.type == X509_KEY_P256) {
-        struct asn1 seq, rr, ss; const uint8_t *q = sig, *qend = sig + siglen; uint8_t rb[32], sb[32];
-        if (asn1_next(&q, qend, &seq) && seq.tag == ASN1_SEQ) {
-            const uint8_t *iq = seq.data, *iqend = seq.data + seq.len;
-            if (asn1_next(&iq, iqend, &rr) && rr.tag == ASN1_INT && asn1_next(&iq, iqend, &ss) && ss.tag == ASN1_INT) {
-                uint32_t rn = rr.len, sn = ss.len; const uint8_t *rd = rr.data, *sd = ss.data;
-                while (rn > 1 && *rd == 0) { rd++; rn--; } while (sn > 1 && *sd == 0) { sd++; sn--; }
-                if (rn <= 32 && sn <= 32) {
-                    memset(rb, 0, 32 - rn); memcpy(rb + 32 - rn, rd, rn);
-                    memset(sb, 0, 32 - sn); memcpy(sb + 32 - sn, sd, sn);
-                    sigok = p256_verify(chain[0].pub.ec_x, chain[0].pub.ec_y, h256, rb, sb);
-                }
-            }
-        }
-    } else if (sigalg == HS_SIG_ECDSA384 && !want_rsa && chain[0].pub.type == X509_KEY_P384) {
-        struct asn1 seq, rr, ss; const uint8_t *q = sig, *qend = sig + siglen; uint8_t rb[48], sb[48];
-        if (asn1_next(&q, qend, &seq) && seq.tag == ASN1_SEQ) {
-            const uint8_t *iq = seq.data, *iqend = seq.data + seq.len;
-            if (asn1_next(&iq, iqend, &rr) && rr.tag == ASN1_INT && asn1_next(&iq, iqend, &ss) && ss.tag == ASN1_INT) {
-                uint32_t rn = rr.len, sn = ss.len; const uint8_t *rd = rr.data, *sd = ss.data;
-                while (rn > 1 && *rd == 0) { rd++; rn--; } while (sn > 1 && *sd == 0) { sd++; sn--; }
-                if (rn <= 48 && sn <= 48) {
-                    memset(rb, 0, 48 - rn); memcpy(rb + 48 - rn, rd, rn);
-                    memset(sb, 0, 48 - sn); memcpy(sb + 48 - sn, sd, sn);
-                    sigok = p384_verify(chain[0].pub.ec_x, chain[0].pub.ec_y, h384, rb, sb);
-                }
-            }
-        }
-    }
+    else if (sigalg == HS_SIG_ECDSA256 && !want_rsa) sigok = x509_ecdsa_verify(&chain[0].pub, h256, 32, sig, siglen);      /* у TLS 1.2 хеш не прив'язаний до кривої ключа */
+    else if (sigalg == HS_SIG_ECDSA384 && !want_rsa) sigok = x509_ecdsa_verify(&chain[0].pub, h384, 48, sig, siglen);
     if (!sigok) return TLS_ECERT;
+    uint8_t srvkey[65];                                      /* msg зараз перезапише наступне повідомлення */
+    memcpy(srvkey, srvpub, publen);
 
     /* ---- ServerHelloDone ---- */
     r = hs_read_msg(c, 14, msg, &mlen, sizeof c->msg, timeout, abort);
@@ -315,8 +291,13 @@ static int do_handshake(struct tls_conn *c, const char *hostname, uint32_t timeo
     if (mlen != 0) return TLS_EPROTO;
 
     /* ---- спільний секрет і ключі ---- */
-    uint8_t premaster[32];
-    x25519(premaster, priv, srvpub);
+    uint8_t premaster[32], pub65[65];
+    if (p256) {
+        uint8_t y[32]; int tries = 0;
+        pub65[0] = 4;
+        do rnd_bytes(priv, 32); while (!p256_mul(pub65 + 1, pub65 + 33, priv, 0, 0) && ++tries < 8);
+        if (tries == 8 || !p256_mul(premaster, y, priv, srvkey + 1, srvkey + 33)) return TLS_EPROTO;
+    } else x25519(premaster, priv, srvkey);
     uint8_t seed[64]; memcpy(seed, crandom, 32); memcpy(seed + 32, srandom, 32);
     uint8_t master[48];
     tls_prf(premaster, 32, "master secret", seed, 64, master, 48);
@@ -327,8 +308,8 @@ static int do_handshake(struct tls_conn *c, const char *hostname, uint32_t timeo
     memcpy(c->wiv, keyblock + 32, 4); memcpy(c->riv, keyblock + 36, 4);
 
     /* ---- ClientKeyExchange ---- */
-    msg[4] = 32; memcpy(msg + 5, mypub, 32);
-    mlen = 33;
+    msg[4] = (uint8_t)publen; memcpy(msg + 5, p256 ? pub65 : mypub, publen);
+    mlen = publen + 1;
     msg[0] = 16; msg[1] = 0; msg[2] = 0; msg[3] = (uint8_t)mlen;
     r = write_handshake(c, msg, mlen + 4);
     if (r) return r;

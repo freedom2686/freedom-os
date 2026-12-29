@@ -9,6 +9,7 @@ void gfx_exit(void);                       /* повернутись у текс
 int  gfx_can_exit(void);
 int  gfx_w(void);
 int  gfx_h(void);
+uint32_t *gfx_surface(int *x0, int *y0, int *x1, int *y1);      /* задній буфер (gfx_w() пікселів у рядку) і поточні межі малювання */
 void gfx_bounds(int x, int y, int w, int h);   /* межі кадру: поза ними не малює ніхто, навіть після gfx_noclip */
 void gfx_clip(int x, int y, int w, int h);
 void gfx_noclip(void);

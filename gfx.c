@@ -77,6 +77,7 @@ void gfx_exit(void) {
 int gfx_can_exit(void) { return can_exit_mode; }
 int gfx_w(void) { return W; }
 int gfx_h(void) { return H; }
+uint32_t *gfx_surface(int *x0, int *y0, int *x1, int *y1) { *x0 = cx0; *y0 = cy0; *x1 = cx1; *y1 = cy1; return bb; }
 
 void gfx_bounds(int x, int y, int w, int h) {
     bx0 = x < 0 ? 0 : x; by0 = y < 0 ? 0 : y;

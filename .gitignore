@@ -25,6 +25,8 @@ tests/test_roots
 tests/test_img
 tests/test_js
 tests/test_page
+tests/test_text
+tests/test_paint
 
 # JetBrains IDE
 .idea/

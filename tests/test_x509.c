@@ -18,7 +18,22 @@ static int name_eq(const struct x509_cert *a_subject_holder, const uint8_t *subj
     return slen == ilen && !memcmp(subj, issuer, slen);
 }
 
+static uint32_t unhex(const char *s, uint8_t *o) { uint32_t n = 0; unsigned v; for (; s[n * 2]; n++) { sscanf(s + n * 2, "%2x", &v); o[n] = (uint8_t)v; } return n; }
+static void ecdsa_mix(void) {                                /* хеш і крива незалежні (openssl dgst -sha256 з ключем P-384 і навпаки) */
+    struct x509_pubkey k; uint8_t q[96], h[48], sig[120]; uint32_t n;
+    memset(&k, 0, sizeof k); k.type = X509_KEY_P384;
+    unhex("913166dd943826697a1711630b7b8d228c5fdc061234995d22b2bcd38992295e9867df4cf2bff16c7af3dba44e9f159cd6c45d18039b25714fd17d9499745fce398bb7d767799496aefd8e41cd837fc06e6f8a30005f61302810e7a8a38cf078", q); memcpy(k.ec_x, q, 48); memcpy(k.ec_y, q + 48, 48);
+    unhex("4154ac2212d7f386074c0331c55d7af2379e35576eb15ab8192fc4ef17d4b204", h);
+    n = unhex("3066023100a1200346c02b3c98929913811cd644f31bbb54387e491ca5741f52963ea45e29ece6997715bbb45875e5fd9d5499af30023100dce642aad355a05e9927586c608b8d54c4f8b98f5038e39944e23827c100e577f687f448a3b90e32bf7614f43ef628c6", sig);
+    CHECK(x509_ecdsa_verify(&k, h, 32, sig, n) == 1); h[5] ^= 1; CHECK(x509_ecdsa_verify(&k, h, 32, sig, n) == 0); CHECK(x509_ecdsa_verify(&k, h, 32, sig, n - 9) == 0);
+    memset(&k, 0, sizeof k); k.type = X509_KEY_P256;
+    unhex("48b4d25b18850053d52fbaf52939ddc9bb3604e056adba7cccbc2bad50184f7f035b4b0d804ce221f683b3ec7a1dcc1abb27e92ca88db3095a910bf8f362e48e", q); memcpy(k.ec_x, q, 32); memcpy(k.ec_y, q + 32, 32);
+    unhex("06260decc8cf4c7678467a3ef878317b892081fe97d0b4ba308d1e5569bceb4a7be044a7fff85997ea2d3dda079fe56d", h);
+    n = unhex("3046022100dd7f0a8d2a27d0b4f31240f44730190990b6432d1e091c6f7924030f726bfd73022100d1209cebfdf30dd7800584e8598f96a9de2921553da73b9218d718f8404c2879", sig);
+    CHECK(x509_ecdsa_verify(&k, h, 48, sig, n) == 1); h[0] ^= 1; CHECK(x509_ecdsa_verify(&k, h, 48, sig, n) == 0);
+}
 int main(void) {
+    ecdsa_mix();
     static uint8_t rootb[4096], interb[4096], leafb[4096];
     static uint8_t d1b[4096], d2b[4096], d3b[4096];
     struct x509_cert root, inter, leaf, d1, d2, d3;

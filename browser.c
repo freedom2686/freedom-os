@@ -4,6 +4,9 @@
 #include "browser.h"
 #include "gfx.h"
 #include "page.h"
+#include "paint.h"
+#include "text.h"
+#include "cookie.h"
 #include "html.h"
 #include "http.h"
 #include "net.h"
@@ -14,17 +17,16 @@
 #include "sched.h"
 
 #define BAR_H BROWSER_BAR_H
-#define STAT_H 20
+#define STAT_H 22
 #define SB_W 14
 #define HIST 32
-#define SEARCH "http://frogfind.com/?q="
-#define READER "http://frogfind.com/read?a="
 #define STACK (2u * 1024 * 1024)         /* розкладка й скрипти рекурсивні */
 #define STACK_LAYOUT (900u * 1024)       /* стільки лишаємо розкладці під скриптом, що її викликав */
 #define SCRIPT_TICKS 1000                /* скільки один скрипт може працювати, не віддаючи керування (10 с) */
 
 /* ---- обмін між задачами (зміни - під irq_save) ---- */
 static char req_url[URL_MAX];
+static char *req_post, req_page[URL_MAX]; /* форма: тип і тіло (0 - звичайний перехід) і сторінка, з якої її надіслано */
 static volatile uint32_t req_gen = 0, done_gen = 0;
 static struct http_progress prog;
 static struct view *ready;                /* новий кадр для вікна */
@@ -32,7 +34,7 @@ static char ready_url[URL_MAX];
 static volatile int ready_fresh, busy, halt, page_edit, js_on = 1, js_errors;     /* ready_fresh: кадр уже нової сторінки */
 static volatile int want_w = 792, want_h = 540, cur_scroll;
 static volatile int ask, ask_y;           /* команда сторінки вікну (WC_*); одна за раз */
-static char ask_arg[URL_MAX];
+static char ask_arg[URL_MAX], *ask_post;
 static int task_id = -1;
 enum { EV_CLICK, EV_HOVER, EV_KEY, EV_SCROLL };
 static struct { int kind, x, y; char key[12]; } evq[32];
@@ -43,9 +45,16 @@ static struct view *view;
 static int scroll = 0, view_w = 0, view_h = 0, hover = -1, sb_drag = 0, sb_off = 0;
 static char cur_url[URL_MAX], input[URL_MAX], alert[400];
 static uint32_t ilen = 0;
-static int editing = 0, sel_all = 0;
+static int editing = 0, sel_all = 0, touched = 0;      /* touched: людина вже щось робила на цій сторінці */
 static char *hist[HIST];
 static int nhist = 0;
+
+/* ---- пошук ---- */
+static const struct { const char *name, *url; } engines[] = {
+    { "DuckDuckGo", "https://html.duckduckgo.com/html/?q=" }, { "Bing", "https://www.bing.com/search?q=" }, { "Google", "https://www.google.com/search?q=" } };
+enum { ENGINES = 3, GOOGLE = 2 };
+static volatile int engine;
+static char last_q[512];                  /* останній запит, уже закодований */
 
 /* ================= службові сторінки ================= */
 #define SMALL 16384
@@ -91,36 +100,44 @@ static const char *err_uk(int e) {
     default: return "Помилка мережі.";
     }
 }
-#define PAGE_CSS "<style>body{margin:24px 32px;color:#1f2937}h1{color:#2d6cdf;margin:0 0 12px}h3{margin:18px 0 6px}ul{margin:0;padding-left:24px}li{margin:3px 0}.n{color:#6b7280}pre{background:#f3f4f6;padding:8px;white-space:pre-wrap}</style>"
+#define PAGE_CSS "<style>body{margin:0;background:#f5f7fb;color:#1f2937;font-size:15px;line-height:1.5}main{max-width:680px;margin:32px auto;padding:0 20px}h1{font-size:28px;margin:0 0 14px;line-height:1.2}h3{font-size:15px;margin:0 0 8px}a{color:#2563eb;text-decoration:none}" \
+    ".c{background:#fff;border-radius:14px;padding:18px 22px;margin:16px 0;box-shadow:0 1px 3px rgba(15,23,42,.12)}.n{color:#6b7280;font-size:13px}pre{background:#f3f4f6;padding:10px;border-radius:8px;white-space:pre-wrap}ul{margin:0;padding-left:20px}li{margin:3px 0}</style><main>"
 
+static void engine_links(char *o, const char *act) {   /* кнопки вибору: "about:engine0" ... або той самий запит в іншому пошуку */
+    for (int i = 0; i < ENGINES; i++) {
+        char d[2] = { (char)('0' + i), 0 };
+        ks_cat(o, "<a class='e", SMALL); if (i == engine) ks_cat(o, " on", SMALL);
+        ks_cat(o, "' href='", SMALL); ks_cat(o, act, SMALL); ks_cat(o, d, SMALL); ks_cat(o, "'>", SMALL); ks_cat(o, engines[i].name, SMALL); ks_cat(o, "</a>", SMALL);
+    }
+}
+#define ENGINE_CSS "<style>.e{display:inline-block;padding:6px 14px;margin:0 8px 0 0;border-radius:16px;background:#e5eaf3;color:#334155}.on{background:#2563eb;color:#fff}</style>"
 static void home_page(char *o) {
     char ip[16];
     struct netif *n = net_active();
-    ks_cpy(o, "<title>Початкова сторінка</title>" PAGE_CSS "<h1>Браузер Freedom OS</h1><p>", SMALL);
+    ks_cpy(o, "<title>Початкова сторінка</title>" PAGE_CSS ENGINE_CSS
+              "<style>.top{text-align:center;padding:26px 0 10px}form{display:flex;background:#fff;border-radius:26px;padding:6px 6px 6px 20px;margin:20px 0 14px;box-shadow:0 2px 10px rgba(15,23,42,.14)}"
+              "input{flex:1;border:0;font-size:17px;padding:6px 0}button{border:0;border-radius:20px;background:#2563eb;color:#fff;font-size:15px;padding:9px 20px}.g{display:grid;grid-template-columns:1fr 1fr;gap:10px}.g a{background:#fff;border-radius:12px;padding:12px 16px;box-shadow:0 1px 3px rgba(15,23,42,.12)}.g span{display:block;color:#6b7280;font-size:13px}</style>"
+              "<div class=top><h1>Freedom OS</h1><form action='about:search'><input name=q placeholder='Що шукаємо?'><button>Знайти</button></form>", SMALL);
+    engine_links(o, "about:engine"); ks_cat(o, "</div>", SMALL);
+    if (engine == GOOGLE) ks_cat(o, "<div class=c>Google часто просить довести, що ви не робот. Таку перевірку цей браузер пройти не може, тож замість результатів буде відмова. DuckDuckGo і Bing працюють без цього.</div>", SMALL);
+    ks_cat(o, "<div class=g><a href='https://uk.wikipedia.org/'>Вікіпедія<span>вільна енциклопедія</span></a><a href='https://www.debian.org/'>Debian<span>операційна система</span></a>"
+              "<a href='https://news.ycombinator.com/'>Hacker News<span>новини технологій</span></a><a href='http://info.cern.ch/'>info.cern.ch<span>перший сайт у світі</span></a></div>"
+              "<div class=c><h3>Стан</h3>", SMALL);
     if (n) { ip_str(n->ip, ip); ks_cat(o, "Мережа: ", SMALL); ks_cat(o, n->name, SMALL); ks_cat(o, ", адреса ", SMALL); ks_cat(o, ip, SMALL); }
     else ks_cat(o, "<b>Мережі немає.</b> Відкрийте «Мережа» в меню.", SMALL);
-    ks_cat(o, "<p>Введіть адресу сайту або слова для пошуку і натисніть Enter."
-              "<h3>Спробуйте</h3><ul>"
-              "<li><a href='https://example.com/'>example.com</a> - найпростіша сторінка"
-              "<li><a href='http://info.cern.ch/'>info.cern.ch</a> - перший вебсайт у світі"
-              "<li><a href='https://www.debian.org/'>debian.org</a> - стилі й картинки"
-              "<li><a href='http://frogfind.com/'>frogfind.com</a> - пошук для старих браузерів"
-              "</ul><h3>Що вміє</h3><ul>"
-              "<li>HTML і CSS: кольори, рамки, float, flex, grid, таблиці, медіазапити"
-              "<li>картинки PNG, JPEG, GIF (з анімацією) і BMP"
-              "<li>JavaScript: зміна сторінки, події, таймери, fetch; вимикається кнопкою JS"
-              "<li>форми, що надсилаються методом GET; http:// і https:// (TLS 1.2)"
-              "</ul><p class=n>Відео, звуку, SVG, WebP, cookies та веб-шрифтів немає, тому складні сайти виглядатимуть спрощено. "
-              "Помилки скриптів сторінки - на <a href='about:log'>about:log</a>. Пошукові запити йдуть на сторонній сервіс FrogFind.", SMALL);
+    ks_cat(o, "<br>Cookies у пам'яті: ", SMALL); ks_catu(o, (uint32_t)cookie_count(), SMALL);
+    ks_cat(o, ". <a href='about:clear'>Очистити</a><p class=n>Пошукові запити йдуть на вибраний сторонній сервіс. Cookies живуть лише до вимкнення, чужі сайти їх не отримують. "
+              "Відео, звуку й веб-шрифтів немає, тож складні сайти виглядатимуть простіше. Помилки скриптів - на <a href='about:log'>about:log</a>.</div>", SMALL);
+}
+static void captcha_page(char *o) {                     /* Google не пускає: запропонувати той самий запит деінде */
+    ks_cpy(o, "<title>Google не відповів</title>" PAGE_CSS ENGINE_CSS "<div class=c><h1>Google просить довести, що ви не робот</h1><p>Для цієї перевірки потрібні можливості, яких цей браузер не має, тому результатів Google показати не вдалося.<p>Той самий запит в іншому пошуку:<p>", SMALL);
+    for (int i = 0; i < GOOGLE; i++) { ks_cat(o, "<a class='e on' href='", SMALL); ks_cat(o, engines[i].url, SMALL); ks_cat(o, last_q, SMALL); ks_cat(o, "'>", SMALL); ks_cat(o, engines[i].name, SMALL); ks_cat(o, "</a>", SMALL); }
+    ks_cat(o, "</div>", SMALL);
 }
 static void error_page(char *o, int e, const char *url) {
-    ks_cpy(o, "<title>Помилка</title>" PAGE_CSS "<h1>Не вдалося відкрити сторінку</h1><p>", SMALL);
+    ks_cpy(o, "<title>Помилка</title>" PAGE_CSS "<div class=c><h1>Не вдалося відкрити сторінку</h1><p>", SMALL);
     ks_cat(o, err_uk(e), SMALL); ks_cat(o, "<p class=n>", SMALL); cat_esc(o, url);
-    if (e == TLS_EUNTRUSTED || e == TLS_ECERT || e == TLS_EHOSTNAME) {
-        ks_cat(o, "<p><a href='" READER, SMALL); cat_query(o, url, SMALL);
-        ks_cat(o, "'>Спробувати відкрити текстову версію через FrogFind</a><p>Увага: FrogFind - сторонній сервіс, "
-                  "він побачить цю адресу і вміст сторінки. Через нього з'єднання з реальним сайтом уже не захищене цим браузером.", SMALL);
-    }
+    ks_cat(o, "</div>", SMALL);
 }
 
 /* ================= задача сторінки ================= */
@@ -145,14 +162,20 @@ static void h_log(void *u, int lv, const char *s) {
     ks_cat(plog, lv == 2 ? "! " : lv ? "? " : "  ", sizeof plog);
     ks_cat(plog, s, n + 590 < sizeof plog ? n + 590 : sizeof plog); ks_cat(plog, "\n", sizeof plog);
 }
-static int h_get(void *u, const char *url, struct http_resp *r) {
+static void h_cookie(void *u, const char *url, const char *set, char *o, uint32_t max) {
+    struct url *a = kmalloc(sizeof *a);
+    (void)u;
+    if (a && !url_parse(url, a)) { if (set) cookie_set(a, set, (uint32_t)strlen(set), 1, rtc_now_unix()); else cookie_get(a, 1, rtc_now_unix(), o, max); }
+    kfree(a);
+}
+static int h_get(void *u, const char *url, const char *post, struct http_resp *r) {
     (void)u;
     if (gen != req_gen || halt) return NET_EABORT;
-    int e = http_get(url, r, &prog);
+    int e = http_request(url, post, web_url(web), r, &prog);
     t0 = sched_now();                                   /* час мережі скрипту не рахуємо */
     return e;
 }
-static const struct web_host host = { 0, h_get, h_stop, h_ms, h_unix, h_log, http_strerror, h_scroll };
+static const struct web_host host = { 0, h_get, h_stop, h_ms, h_unix, h_log, http_strerror, h_scroll, h_cookie };
 
 static void publish(struct view *v, int fresh, const char *url) {
     uint32_t f = irq_save();
@@ -162,7 +185,7 @@ static void publish(struct view *v, int fresh, const char *url) {
     irq_restore(f);
     view_free(old);
 }
-static struct web *load(const char *url) {              /* завантажити адресу (або скласти службову сторінку) */
+static struct web *load(const char *url, const char *post, const char *page) {      /* завантажити адресу (або скласти службову сторінку) */
     static struct http_resp r;
     struct web *w = 0;
     char *o = kmalloc(SMALL);
@@ -172,17 +195,23 @@ static struct web *load(const char *url) {              /* завантажит�
     memset(&r, 0, sizeof r);
     ks_cpy(r.url, url, URL_MAX);
     if (ks_eq(url, "about:log")) {
-        ks_cpy(o, "<title>Журнал скриптів</title>" PAGE_CSS "<h1>Журнал скриптів попередньої сторінки</h1><p class=n>! - помилка, ? - попередження<pre>", SMALL);
+        ks_cpy(o, "<title>Журнал скриптів</title>" PAGE_CSS "<div class=c><h1>Журнал скриптів</h1><p class=n>Попередня сторінка. ! - помилка, ? - попередження<pre>", SMALL);
         cat_esc(o, plog[0] ? plog : "порожньо");
-    } else if (ks_ieqn(url, "about:", 6)) home_page(o);
+    } else if (ks_ieqn(url, "about:", 6)) {
+        if (ks_ieqn(url, "about:engine", 12) && url[12] >= '0' && url[12] < '0' + ENGINES) engine = url[12] - '0';
+        if (ks_eq(url, "about:clear")) cookie_clear();
+        home_page(o); ks_cpy(r.url, "about:home", URL_MAX);
+    }
     else {
         plog[0] = 0;
-        int e = http_get(url, &r, &prog);
+        int e = http_request(url, post, post ? page : 0, &r, &prog), sorry = 0;
+        for (const char *c = r.url; *c; c++) if (ks_ieqn(c, ".google.", 8)) sorry |= 1; else if (ks_ieqn(c, "/sorry/", 7)) sorry |= 2;
         if (e) error_page(o, e, r.url);
+        else if (sorry == 3 && last_q[0]) captcha_page(o);
         else {
             int html = !r.type[0] || ks_ieqn(r.type, "text/html", 9) || ks_ieqn(r.type, "application/xhtml", 17), img = ks_ieqn(r.type, "image/", 6);
             if (!r.len) {
-                ks_cpy(o, "<title>Порожня відповідь</title>" PAGE_CSS "<h1>Порожня відповідь</h1><p>Код ", SMALL);
+                ks_cpy(o, "<title>Порожня відповідь</title>" PAGE_CSS "<div class=c><h1>Порожня відповідь</h1><p>Код ", SMALL);
                 ks_catu(o, (uint32_t)r.status, SMALL); ks_cat(o, " ", SMALL); cat_esc(o, r.reason);
             } else if (html) own = 0;
             else if (img) { ks_cpy(o, "<title>Картинка</title><body style='margin:0;background:#202020;text-align:center'><img style='max-width:100%' src=\"", SMALL); cat_esc(o, r.url); ks_cat(o, "\">", SMALL); }
@@ -196,7 +225,7 @@ static struct web *load(const char *url) {              /* завантажит�
                     r.buf = r.body = (uint8_t *)p; r.len = n; own = 0; js = 0;
                 }
             } else {
-                ks_cpy(o, "<title>Файл</title>" PAGE_CSS "<h1>Цей файл показати не можна</h1><p>Тип: ", SMALL);
+                ks_cpy(o, "<title>Файл</title>" PAGE_CSS "<div class=c><h1>Цей файл показати не можна</h1><p>Тип: ", SMALL);
                 cat_esc(o, r.type); ks_cat(o, "<p>Зберегти його можна в терміналі: get адреса ім'я", SMALL);
             }
         }
@@ -208,7 +237,8 @@ static struct web *load(const char *url) {              /* завантажит�
     kfree(o);
     return w;
 }
-static void events(void) {
+static int events(void) {                               /* скільки подій передано сторінці */
+    int n = 0;
     while (ev_r != ev_w && gen == req_gen) {
         uint32_t i = ev_r % 32;
         int k = evq[i].kind, x = evq[i].x, y = evq[i].y; char key[12];
@@ -219,7 +249,9 @@ static void events(void) {
         else if (k == EV_HOVER) web_hover(web, x, y);
         else if (k == EV_KEY) web_key(web, key);
         else web_event(web, "scroll");
+        n++;
     }
+    return n;
 }
 static void commands(void) {                            /* передати вікну, чого хоче сторінка */
     static char a[URL_MAX];
@@ -227,13 +259,14 @@ static void commands(void) {                            /* передати ві
     while (!ask) {
         int k = web_command(web, a, sizeof a, &y);
         if (!k) return;
+        if (k == WC_POST) { const char *b = web_post(web); uint32_t n = (uint32_t)strlen(b) + 1; if (!(ask_post = kmalloc(n))) return; memcpy(ask_post, b, n); }
         uint32_t f = irq_save();
         memcpy(ask_arg, a, sizeof a); ask_y = y; ask = k;
         irq_restore(f);
     }
 }
 static void loader(void *arg) {
-    static char url[URL_MAX];
+    static char url[URL_MAX], page[URL_MAX];
     int more = 0, wait = -1;
     uint32_t drawn = 0, next = 0, cost = 0;            /* cost - скільки тривала остання розкладка */
     (void)arg;
@@ -242,11 +275,13 @@ static void loader(void *arg) {
         if (gen != req_gen) {                           /* нова адреса */
             uint32_t f = irq_save();
             gen = req_gen;
-            memcpy(url, req_url, URL_MAX);
-            prog.abort = 0; prog.stage = 0; prog.bytes = 0; prog.keep = 1; halt = 0; js_errors = 0;
+            memcpy(url, req_url, URL_MAX); memcpy(page, req_page, URL_MAX);
+            char *post = req_post; req_post = 0;
+            prog.abort = 0; prog.stage = 0; prog.bytes = 0; prog.keep = prog.jar = 1; halt = 0; js_errors = 0;
             irq_restore(f);
             web_close(web);
-            web = load(url);
+            web = load(url, post, page);
+            kfree(post);
             f = irq_save(); ev_r = ev_w; page_edit = 0; ask = 0; irq_restore(f);
             if (gen != req_gen) continue;
             if (!web) { publish(0, 1, url); busy = 0; continue; }
@@ -254,13 +289,13 @@ static void loader(void *arg) {
         }
         if (!web) { task_sleep(5); continue; }
         web_resize(web, want_w, want_h);
-        events();
+        if (events()) { wait = 0; next = sched_now(); }
         t0 = sched_now();
         if (wait >= 0 && (int32_t)(sched_now() - next) >= 0) { wait = web_timers(web); next = sched_now() + (uint32_t)(wait > 0 ? (wait + 9) / 10 : 1); }
         commands();
         t0 = sched_now();
         if (!halt) more = web_step(web); else more = 0;
-        if (more && wait < 0) wait = 0;                 /* скрипт міг завести таймер */
+        if (more) { wait = 0; next = sched_now(); }     /* скрипт міг завести таймер, коротший за той, якого чекаємо */
         busy = more;
         /* Поки сторінка вантажиться, показуємо проміжний стан не частіше ніж 4 рази на секунду, далі - одразу */
         if (gen == req_gen && (!more || sched_now() - drawn > 25 + cost * 4)) {
@@ -293,14 +328,24 @@ static void push(int kind, int x, int y, const char *key) {
     irq_restore(f);
     if (task_id > 0) sched_wake(task_id, 0);
 }
-static void request(const char *url) {
+static void request_with(const char *url, char *post) {  /* post (kmalloc) переходить до задачі сторінки */
+    static char u[URL_MAX];
+    if (ks_ieqn(url, "about:search?q=", 15)) {          /* поле пошуку на початковій сторінці */
+        ks_cpy(last_q, url + 15, sizeof last_q);
+        ks_cpy(u, engines[engine].url, URL_MAX); ks_cat(u, last_q, URL_MAX);
+        url = u;
+    }
     uint32_t f = irq_save();
-    ks_cpy(req_url, url, URL_MAX);
+    char *old = req_post;
+    ks_cpy(req_url, url, URL_MAX); ks_cpy(req_page, cur_url, URL_MAX); req_post = post;
     req_gen++; prog.abort = 1;
     irq_restore(f);
+    kfree(old);
+    touched = 0;
     ks_cpy(input, url, URL_MAX); ilen = (uint32_t)strlen(input);
     editing = 0; alert[0] = 0;
 }
+static void request(const char *url) { request_with(url, 0); }
 static void stop(void) {                                /* перше натискання - не вантажити далі, показати, що є */
     uint32_t f = irq_save();
     if (loading()) { prog.abort = 1; req_gen++; done_gen = req_gen; ks_cpy(req_url, "about:home", URL_MAX); }
@@ -330,7 +375,7 @@ static void submit(void) {                             /* Enter в адресн�
     const char *s = input + n;
     if (!*s) return;
     for (const char *p = s; *p && *p != '/'; p++) { if (*p == ' ' || (uint8_t)*p >= 128) space = 1; if (*p == '.' || *p == ':') dot = 1; }
-    if (space || !dot) { ks_cpy(u, SEARCH, URL_MAX); cat_query(u, s, URL_MAX); }
+    if (space || !dot) { last_q[0] = 0; cat_query(last_q, s, sizeof last_q); ks_cpy(u, engines[engine].url, URL_MAX); ks_cat(u, last_q, URL_MAX); }
     else {
         u[0] = 0;
         if (!ks_ieqn(s, "http://", 7) && !ks_ieqn(s, "https://", 8) && !ks_ieqn(s, "about:", 6)) ks_cpy(u, "http://", URL_MAX);
@@ -377,7 +422,7 @@ int browser_tick(void) {
         view_free(old);
         hover = -1;
         if (fresh) {
-            scroll = cur_scroll = 0;
+            scroll = cur_scroll = 0; touched = 0;
             if (!editing || sel_all) { ks_cpy(input, ks_eq(cur_url, "about:home") ? "" : cur_url, URL_MAX); ilen = (uint32_t)strlen(input); }
         } else if (scroll > max_scroll()) scroll_to(scroll);
         dirty = 1;
@@ -388,7 +433,8 @@ int browser_tick(void) {
         memcpy(a, ask_arg, sizeof a);
         ask = 0;
         dirty = 1;
-        if (k == WC_NAV) go(a);
+        if (k == WC_NAV) { if (touched) go(a); else request(a); }      /* сторінка сама перейшла далі: "Назад" має її проминути */
+        else if (k == WC_POST) { char *b = ask_post; ask_post = 0; remember(); request_with(a, b); }
         else if (k == WC_BACK) back();
         else if (k == WC_RELOAD) request(cur_url);
         else if (k == WC_URL) { ks_cpy(cur_url, a, URL_MAX); if (!editing) { ks_cpy(input, a, URL_MAX); ilen = (uint32_t)strlen(input); } }
@@ -403,70 +449,27 @@ int browser_tick(void) {
 }
 
 /* ================= малювання ================= */
-static void btn(int x, int y, int w, const char *t, int on) {
-    gfx_rect(x, y, w, 24, on ? 0x3D5A80 : 0x9AA3B5);
-    gfx_text(x + (w - gfx_text_w(t)) / 2, y + 4, t, 0xFFFFFF, -1);
+static struct surf canvas(void) { struct surf s; s.px = gfx_surface(&s.x0, &s.y0, &s.x1, &s.y1); s.w = gfx_w(); return s; }
+static int text_w(const char *t, int fl, int size) { return (txt_width(fl, size, t, (uint32_t)strlen(t)) + 63) >> 6; }
+static int text_at(int x, int base, const char *t, int fl, int size, uint32_t c) { struct surf s = canvas(); return paint_text(&s, x, base, t, (uint32_t)strlen(t), fl, size, c); }
+static void pill(int x, int y, int w, int h, int r, uint32_t argb) { struct surf s = canvas(); paint_round(&s, x, y, w, h, r, argb); }
+static void btn(int x, int y, int w, int h, const char *t, int size, uint32_t bg, uint32_t fg) {
+    int a, d, l;
+    txt_metrics(0, size, &a, &d, &l);
+    if (bg >> 24) pill(x, y, w, h, h / 2, bg);
+    text_at(x + (w - text_w(t, 0, size)) / 2, y + (h + a - d) / 2, t, 0, size, fg);
 }
-#define X_BACK 6
-#define X_LOAD 74
-#define X_HOME 166
-#define X_URL  240
-static int go_x(int cw) { return cw - 80; }
-static int js_x(int cw) { return cw - 116; }
+#define X_BACK 8
+#define X_LOAD 44
+#define X_HOME 80
+#define X_URL  122
+#define B_SIZE 32
+#define JS_W   36
+#define ENG_W  98
+static int js_x(int cw) { return cw - JS_W - 8; }
+static int eng_x(int cw) { return js_x(cw) - ENG_W - 6; }
 
-static void text_part(int x, int y, const char *s, uint32_t n, uint32_t c, int size, int bold) {
-    char b[128];
-    while (n) {
-        uint32_t k = n < sizeof b - 1 ? n : sizeof b - 1;
-        while (k < n && k > 1 && ((uint8_t)s[k] & 0xC0) == 0x80) k--;      /* не різати символ UTF-8 */
-        memcpy(b, s, k); b[k] = 0;
-        if (size > 1) { gfx_text_scaled(x, y, b, c, size); if (bold) gfx_text_scaled(x + 1, y, b, c, size); x += gfx_text_w(b) * size; }
-        else { if (bold) gfx_text(x + 1, y, b, c, -1); x = gfx_text(x, y, b, c, -1); }
-        s += k; n -= k;
-    }
-}
-static int imax(int a, int b) { return a > b ? a : b; }
 static int imin(int a, int b) { return a < b ? a : b; }
-
-static void draw_page(int cx, int cy) {
-    int oy = cy - scroll, x1 = cx + view_w, y1 = cy + view_h, cl = 0;
-    uint32_t now = sched_now();
-    for (uint32_t i = 0; i < view->n; i++) {
-        const struct ditem *q = &view->it[i];
-        int x = cx + q->x, y = oy + q->y;
-        if (y >= y1 || y + q->h + 4 <= cy || x >= x1 || x + q->w + 4 <= cx) continue;
-        if (q->cx0 > -1000000) {                          /* overflow: hidden */
-            int a = imax(cx, cx + q->cx0), b = imax(cy, oy + q->cy0), c = imin(x1, cx + q->cx1), d = imin(y1, oy + q->cy1);
-            if (a >= c || b >= d) continue;
-            gfx_clip(a, b, c - a, d - b); cl = 1;
-        } else if (cl) { gfx_clip(cx, cy, view_w, view_h); cl = 0; }
-        if (q->kind == IT_BOX) {
-            if (q->bg >> 24) gfx_fill(x, y, q->w, q->h, q->bg);
-            const uint8_t *w = q->u.b.w; const uint32_t *c = q->u.b.c;
-            if (w[0]) gfx_fill(x, y, q->w, w[0], c[0]);
-            if (w[2]) gfx_fill(x, y + q->h - w[2], q->w, w[2], c[2]);
-            if (w[3]) gfx_fill(x, y + w[0], w[3], q->h - w[0] - w[2], c[3]);
-            if (w[1]) gfx_fill(x + q->w - w[1], y + w[0], w[1], q->h - w[0] - w[2], c[1]);
-        } else if (q->kind == IT_TEXT) {
-            if (q->bg >> 24) gfx_fill(x - 1, y - 1, q->w + 2, q->h + 2, q->bg);
-            if (!(q->color >> 24)) continue;
-            uint32_t c = (q->link >= 0 && q->link == hover ? 0xC2410C : q->color) & 0xFFFFFF;
-            text_part(x, y, view->text + q->u.t.off, q->u.t.len, c, q->scale, q->bold);
-            if (q->deco & 1) gfx_rect(x, y + 16 * q->scale - 1, q->w, 1, c);
-            if (q->deco & 2) gfx_rect(x, y + 8 * q->scale, q->w, q->scale, c);
-        } else if (q->kind == IT_IMG) { const struct bitmap *b = anim_at(q->u.i.a, now); gfx_blit(x, y, b->w, b->h, b->px); }
-        else {                                            /* фонова картинка: повторити в межах елемента */
-            const struct bitmap *b = anim_at(q->u.i.a, now);
-            int a = imax(cx, x), t = imax(cy, y), c = imin(x1, x + q->w), d = imin(y1, y + q->h), sx = x + q->u.i.ox, sy = y + q->u.i.oy;
-            if (q->cx0 > -1000000) { a = imax(a, cx + q->cx0); t = imax(t, oy + q->cy0); c = imin(c, cx + q->cx1); d = imin(d, oy + q->cy1); }
-            if (a >= c || t >= d) continue;
-            gfx_clip(a, t, c - a, d - t); cl = 1;
-            if (q->u.i.rx) { while (sx > a) sx -= b->w; while (sx + b->w <= a) sx += b->w; }
-            if (q->u.i.ry) { while (sy > t) sy -= b->h; while (sy + b->h <= t) sy += b->h; }
-            for (int yy = sy; yy < d; yy += b->h) { for (int xx = sx; xx < c; xx += b->w) { gfx_blit(xx, yy, b->w, b->h, b->px); if (!q->u.i.rx) break; } if (!q->u.i.ry) break; }
-        }
-    }
-}
 static void sb_geometry(int *y, int *h) {              /* повзунок відносно верху сторінки */
     int total = view ? view->h : 0;
     *h = total > view_h ? (int)((int64_t)view_h * view_h / total) : view_h;
@@ -476,58 +479,73 @@ static void sb_geometry(int *y, int *h) {              /* повзунок ві�
     *y = m ? (int)((int64_t)(view_h - *h) * scroll / m) : 0;
 }
 static void draw_alert(int cx, int cy) {               /* повідомлення alert() */
-    int w = imin(view_w - 40, 440), cols = (w - 32) / 8, x = cx + (view_w - w) / 2, y = cy + 40, rows = 0;
-    const char *s = alert;
-    char line[128]; int k = 0, c = 0;
-    if (cols > 60) cols = 60;
-    for (const char *p = alert; *p; p++) { if ((*p & 0xC0) != 0x80) c++; if (*p == '\n' || c >= cols) { rows++; c = 0; } }
-    rows = imin(rows + 1, 14);
-    gfx_rect(x + 4, y + 4, w, rows * 18 + 70, 0x9CA3AF);
-    gfx_rect(x, y, w, rows * 18 + 70, 0xFFFFFF); gfx_frame(x, y, w, rows * 18 + 70, 0x3D5A80);
-    y += 14; c = 0;
-    for (int r = 0; r < rows;) {
-        if (!*s || *s == '\n' || (c >= cols && (*s & 0xC0) != 0x80) || k + 1 >= (int)sizeof line) { line[k] = 0; gfx_text(x + 16, y, line, 0x111111, -1); y += 18; r++; k = c = 0; if (!*s) break; if (*s == '\n') s++; continue; }
-        if ((*s & 0xC0) != 0x80) c++;
-        line[k++] = *s++;
+    int w = imin(view_w - 40, 440), x = cx + (view_w - w) / 2, y = cy + 40, rows = 1;
+    const char *s = alert, *p; int tw = 0, max = (w - 48) * 64;
+    for (int pass = 0; pass < 2; pass++) {              /* спершу рахуємо рядки, потім малюємо */
+        const char *line = s, *sp = 0; int n = 0; tw = 0;
+        if (pass) {
+            struct surf c = canvas(); int h = rows * 21 + 84;
+            paint_shadow(&c, x, y, w, h, 14, 8, 30, 0x50000000); paint_round(&c, x, y, w, h, 14, 0xFFFFFFFF);
+        }
+        for (p = s;;) {
+            uint32_t k = 1; while ((p[k] & 0xC0) == 0x80 && *p) k++;
+            int c = *p ? txt_width(0, 15, p, k) : 0, wrap = *p && *p != '\n' && tw + c > max && p > line;
+            if (!*p || *p == '\n' || wrap) {
+                const char *e = wrap && sp ? sp : p;
+                if (pass && n < 14) { struct surf q = canvas(); paint_text(&q, x + 24, y + 34 + n * 21, line, (uint32_t)(e - line), 0, 15, 0x1F2937); }
+                n++;
+                if (!*p) break;
+                p = line = *e == ' ' || *e == '\n' ? e + 1 : e; sp = 0; tw = 0;
+                continue;
+            }
+            if (*p == ' ') sp = p;
+            tw += c; p += k;
+        }
+        if (!pass) rows = imin(n, 14);
     }
-    btn(x + w / 2 - 30, y + 14, 60, "OK", 1);
+    btn(x + w - 96, y + rows * 21 + 36, 76, 32, "OK", 14, 0xFF2563EB, 0xFFFFFF);
 }
 
 void browser_draw(int cx, int cy, int cw, int ch) {
     view_w = cw - SB_W; view_h = ch - BAR_H - STAT_H;
     if (view_h < 16) view_h = 16;
     want_w = view_w; want_h = view_h;
-    gfx_rect(cx, cy, cw, BAR_H, 0xDDDDDD);
-    btn(cx + X_BACK, cy + 5, 62, "Назад", nhist > 0);
-    btn(cx + X_LOAD, cy + 5, 86, loading() || busy ? "Стоп" : "Оновити", 1);
-    btn(cx + X_HOME, cy + 5, 68, "Додому", 1);
-    btn(cx + js_x(cw), cy + 5, 30, "JS", js_on);
-    btn(cx + go_x(cw), cy + 5, 74, "Перейти", 1);
+    gfx_rect(cx, cy, cw, BAR_H, 0xF1F4F9);
+    gfx_rect(cx, cy + BAR_H - 1, cw, 1, 0xDCE2EC);
+    btn(cx + X_BACK, cy + 5, B_SIZE, B_SIZE, "\xE2\x86\x90", 20, 0, nhist > 0 ? 0x334155 : 0xB6C0CF);
+    btn(cx + X_LOAD, cy + 5, B_SIZE, B_SIZE, loading() || busy ? "\xE2\x9C\x95" : "\xE2\x86\xBB", loading() || busy ? 16 : 21, 0, 0x334155);
+    btn(cx + X_HOME, cy + 5, B_SIZE, B_SIZE, "\xE2\x8C\x82", 22, 0, 0x334155);
+    btn(cx + eng_x(cw), cy + 7, ENG_W, 28, engines[engine].name, 13, 0xFFE2E8F2, 0x334155);
+    btn(cx + js_x(cw), cy + 7, JS_W, 28, "JS", 13, js_on ? 0xFF2563EB : 0xFFE2E8F2, js_on ? 0xFFFFFF : 0x64748B);
 
-    int ux = cx + X_URL, uw = js_x(cw) - X_URL - 6;
-    gfx_rect(ux, cy + 5, uw, 24, 0xFFFFFF);
-    gfx_frame(ux, cy + 5, uw, 24, editing ? 0x3A86FF : 0x888888);
-    gfx_clip(ux + 2, cy + 5, uw - 4, 24);
-    int tw = gfx_text_w(input), tx = ux + 6;
-    if (editing && tw > uw - 24) tx -= tw - (uw - 24);          /* видно кінець, де курсор */
-    if (editing && sel_all && ilen) gfx_rect(tx, cy + 8, tw, 18, 0xBBD3FF);
-    if (!ilen && !editing) gfx_text(tx, cy + 9, "Адреса або пошук", 0x999999, -1);
-    int ex = gfx_text(tx, cy + 9, input, 0x111111, -1);
-    if (editing && ((sched_now() / 50) & 1)) gfx_rect(ex, cy + 9, 2, 16, 0x111111);
+    int ux = cx + X_URL, uw = eng_x(cw) - X_URL - 8;
+    if (editing) pill(ux - 2, cy + 4, uw + 4, 34, 17, 0xFF93B8FA);
+    pill(ux, cy + 6, uw, 30, 15, 0xFFFFFFFF);
+    int tw = text_w(input, 0, 14), tx = ux + 16, base = cy + 26, sec = !editing && ks_ieqn(cur_url, "https:", 6) && !loading() && ilen && view && !ks_eq(view->title, "Помилка") && !ks_eq(view->title, "Google не відповів");
+    if (sec) {                                          /* замочок: з'єднання захищене */
+        pill(tx + 1, cy + 14, 8, 10, 4, 0xFF15803D); pill(tx + 3, cy + 16, 4, 8, 2, 0xFFFFFFFF); pill(tx - 1, cy + 19, 12, 9, 2, 0xFF15803D);
+        tx += 18;
+    }
+    gfx_clip(ux + 12, cy + 6, uw - 24, 30);
+    if (editing && tw > uw - 40) tx -= tw - (uw - 40);          /* видно кінець, де курсор */
+    if (editing && sel_all && ilen) gfx_rect(tx, cy + 12, tw, 19, 0xBBD3FF);
+    if (!ilen && !editing) text_at(tx, base, "Адреса або пошук", 0, 14, 0x94A3B8);
+    int ex = text_at(tx, base, input, 0, 14, 0x1F2937);
+    if (editing && ((sched_now() / 50) & 1)) gfx_rect(ex, cy + 12, 1, 19, 0x111111);
 
     int py = cy + BAR_H;
     gfx_clip(cx, py, view_w, view_h);
     gfx_rect(cx, py, view_w, view_h, view ? view->bg & 0xFFFFFF : 0xFFFFFF);
-    if (view) draw_page(cx, py);
-    gfx_clip(cx, py, view_w, view_h);
+    if (view) { struct surf s = canvas(); view_paint(&s, view, cx, py - scroll, hover, sched_now()); }
     if (alert[0]) draw_alert(cx, py);
     gfx_clip(cx, cy, cw, ch);
-    gfx_rect(cx + view_w, py, SB_W, view_h, 0xE5E7EB);
-    if (max_scroll()) { int y, h; sb_geometry(&y, &h); gfx_rect(cx + view_w + 2, py + y, SB_W - 4, h, sb_drag ? 0x3A86FF : 0x9AA3B5); }
+    gfx_rect(cx + view_w, py, SB_W, view_h, 0xF1F4F9);
+    if (max_scroll()) { int y, h; sb_geometry(&y, &h); pill(cx + view_w + 3, py + y + 2, SB_W - 6, h - 4, (SB_W - 6) / 2, sb_drag ? 0xFF64748B : 0xFFB6C0CF); }
 
     int sy = cy + ch - STAT_H;
-    char s[200];
-    gfx_rect(cx, sy, cw, STAT_H, 0xE9E9E9);
+    static char s[URL_MAX + 200];
+    gfx_rect(cx, sy, cw, STAT_H, 0xF1F4F9);
+    gfx_rect(cx, sy, cw, 1, 0xDCE2EC);
     s[0] = 0;
     if (loading()) {
         int st = prog.stage;
@@ -544,7 +562,7 @@ void browser_draw(int cx, int cy, int cw, int ch) {
         if (js_errors) { ks_cat(s, ". Помилок скриптів: ", sizeof s); ks_catu(s, (uint32_t)js_errors, sizeof s); ks_cat(s, " (див. about:log)", sizeof s); }
     }
     gfx_clip(cx, sy, cw - 20, STAT_H);
-    gfx_text(cx + 8, sy + 2, s, 0x444444, -1);
+    text_at(cx + 10, sy + 16, s, 0, 13, 0x64748B);
 }
 
 /* ================= миша і клавіатура ================= */
@@ -554,6 +572,7 @@ static int link_at(int x, int y) {                     /* координати �
     for (uint32_t i = view->n; i--;) {
         const struct ditem *q = &view->it[i];
         if (x < q->x || x >= q->x + q->w || y < q->y || y >= q->y + q->h || x < q->cx0 || x >= q->cx1 || y < q->cy0 || y >= q->cy1) continue;
+        if (q->kind == IT_SHADOW || !q->alpha) continue;
         if (q->link >= 0) return q->link;
         if (q->kind != IT_BOX || q->bg >> 24) return -1;       /* непрозоре закриває те, що під ним */
     }
@@ -572,11 +591,11 @@ void browser_press(int x, int y) {
     int cw = view_w + SB_W;
     if (alert[0]) { alert[0] = 0; return; }
     if (y < BAR_H) {
-        if (x >= X_BACK && x < X_BACK + 62) back();
-        else if (x >= X_LOAD && x < X_LOAD + 86) { if (loading() || busy) stop(); else request(cur_url); }
-        else if (x >= X_HOME && x < X_HOME + 68) go("about:home");
-        else if (x >= go_x(cw)) submit();
+        if (x >= X_BACK && x < X_BACK + B_SIZE) back();
+        else if (x >= X_LOAD && x < X_LOAD + B_SIZE) { if (loading() || busy) stop(); else request(cur_url); }
+        else if (x >= X_HOME && x < X_HOME + B_SIZE) go("about:home");
         else if (x >= js_x(cw)) { js_on = !js_on; if (!loading()) request(cur_url); }
+        else if (x >= eng_x(cw)) { engine = (engine + 1) % ENGINES; if (ks_eq(cur_url, "about:home") && !loading()) request(cur_url); }
         else if (x >= X_URL) { sel_all = !editing; editing = 1; }
         return;
     }
@@ -591,6 +610,7 @@ void browser_press(int x, int y) {
         sb_move(y);
         return;
     }
+    touched = 1;
     if (!loading()) push(EV_CLICK, x, y - BAR_H + scroll, "");
 }
 int browser_move(int x, int y, int down) {
@@ -610,6 +630,7 @@ void browser_key(uint8_t b) {
     if (!editing) {                                     /* сторінці: у поле вводу чи обробникам клавіш */
         static const char *const nm[] = { 0, "ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End" };
         const char *k = b >= GK_UP && b <= GK_END ? nm[b] : b == 0x08 ? "Backspace" : b == '\n' ? "Enter" : b == 27 ? "Escape" : 0;
+        if (b == '\n' || b >= 32) touched = 1;
         if (k) push(EV_KEY, 0, 0, k);
         else if (b >= 32 && b != 127) {                 /* символ UTF-8 приходить по байтах */
             if ((b & 0xC0) != 0x80) np = 0;

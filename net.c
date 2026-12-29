@@ -639,11 +639,18 @@ int tcp_open(uint32_t ip, uint16_t port, volatile int *abort) {
 
 int tcp_send(int id, const void *data, uint32_t len) {
     struct tcp *c = &tcb[id];
-    uint32_t f = irq_save();
-    int r = c->err ? c->err : c->txlen + len > TXCAP ? NET_ENOMEM : NET_OK;
-    if (r == NET_OK) { memcpy(c->tx + c->txlen, data, len); c->txlen += len; tcp_flush(c); }
-    irq_restore(f);
-    return r;
+    const uint8_t *p = data;
+    uint32_t t0 = sched_now();
+    for (;;) {                                         /* довге - частинами, в міру того як сервер підтверджує прийняте */
+        uint32_t f = irq_save();
+        int r = c->err;
+        uint32_t k = TXCAP - c->txlen < len ? TXCAP - c->txlen : len;
+        if (!r && k) { memcpy(c->tx + c->txlen, p, k); c->txlen += k; p += k; len -= k; tcp_flush(c); t0 = sched_now(); }
+        irq_restore(f);
+        if (r || !len) return r;
+        if (sched_now() - t0 > 20 * HZ) return NET_ETIMEOUT;
+        if (!net_poll()) net_idle();
+    }
 }
 
 int tcp_recv(int id, void *buf, uint32_t max, uint32_t timeout, volatile int *abort) {
