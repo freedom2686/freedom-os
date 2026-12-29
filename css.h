@@ -30,7 +30,7 @@ struct style {
     /* успадковуються */
     uint32_t color;
     int fs, lh;                                           /* розмір шрифту і рядка (0 = звичайний), px */
-    uint8_t bold, italic, underline, strike, align, ws, tt, list, hidden, spacing, collapse, breakw, mono;
+    uint8_t bold, italic, underline, strike, align, ws, tt, list, hidden, spacing, collapse, breakw, mono;                               /* mono: родина шрифту - TF_MONO, TF_FIXEL, TF_ARSENAL або 0 */
     int ls;                                               /* letter-spacing, 1/64 px */
     struct cvar *vars;
     struct paint fill, stroke; int strokew; uint8_t evenodd, cap, join, fillop, strokeop;      /* SVG; strokew - у сотих */

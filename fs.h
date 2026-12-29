@@ -5,7 +5,7 @@
 #define FS_MAX_NODES 64
 #define FS_NAME_MAX  27
 #define FS_PATH_MAX  128
-#define FS_MAX_FILE  65536u
+#define FS_MAX_FILE  262144u             /* малюнок PNG має вміститись */
 #define FS_FILE 1
 #define FS_DIR  2
 

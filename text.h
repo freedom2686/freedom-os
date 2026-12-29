@@ -1,8 +1,8 @@
 #ifndef TEXT_H
 #define TEXT_H
-/* Згладжені шрифти TrueType довільного розміру (браузер). Вбудовані Roboto і DejaVu Sans Mono, див. fonts/. */
+/* Згладжені шрифти TrueType довільного розміру (браузер). Вбудовані Roboto, DejaVu Sans Mono, Fixel і Arsenal, див. fonts/. */
 #include <stdint.h>
-enum { TF_BOLD = 1, TF_MONO = 2, TF_ITALIC = 4 };
+enum { TF_BOLD = 1, TF_MONO = 2, TF_ITALIC = 4, TF_FIXEL = 8, TF_ARSENAL = 16 };      /* без назви родини - Roboto */
 /* Вимірювання: не чіпає екрана, доступне з будь-якої задачі. Ширини - у 1/64 пікселя */
 int  txt_adv(int fl, int size, uint32_t cp);
 int  txt_width(int fl, int size, const char *s, uint32_t n);

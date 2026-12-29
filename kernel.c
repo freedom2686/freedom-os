@@ -1,4 +1,4 @@
-/* Freedom OS 1.6: згладжені шрифти, SVG, WebP, cookies; 1.5: CSS, картинки і JavaScript у браузері; 1.4: HTTPS (TLS 1.2, X.509); 1.3: мережа (Ethernet, TCP/IP, прототип Wi-Fi) і браузер; 1.2: файли в GUI, захист /bin; 1.1: зміна розміру вікон; 1.0: стільниця (вікна, миша), кирилиця (UTF-8) і українська розкладка.
+/* Freedom OS 1.7: нова стільниця, калькулятор, малювальник; 1.6: згладжені шрифти, SVG, WebP, cookies; 1.5: CSS, картинки і JavaScript у браузері; 1.4: HTTPS (TLS 1.2, X.509); 1.3: мережа (Ethernet, TCP/IP, прототип Wi-Fi) і браузер; 1.2: файли в GUI, захист /bin; 1.1: зміна розміру вікон; 1.0: стільниця (вікна, миша), кирилиця (UTF-8) і українська розкладка.
  * Увага: текстовий режим VGA знає лише CP437, тому весь вивід англійською. */
 #include <stdint.h>
 #include <stddef.h>
@@ -317,9 +317,15 @@ static void keyboard_byte(uint8_t sc) {
     if (sc & 0x80 || sc >= 58) return;
     char c = shift ? map_s[sc] : map_n[sc];
     if (!c) return;
-    if (ctrl && (c == 'c' || c == 'C')) { fg_interrupt = 1; if (net_abort_flag) *net_abort_flag = 1; return; }
     int to_gui = gui_active && !gui_focus_terminal();
-    if (ctrl && (c == 's' || c == 'S')) { if (to_gui) gui_key_push(0x13); return; }
+    if (ctrl && to_gui) {                                   /* копіювати, вставити, скасувати, зберегти - вікнам; решта комбінацій нічого не друкує */
+        char l = c | 32;
+        uint8_t k = l == 'c' ? GK_COPY : l == 'v' ? GK_PASTE : l == 'z' ? GK_UNDO : l == 's' ? GK_SAVE : 0;
+        if (k) gui_key_push(k);
+        return;
+    }
+    if (ctrl && (c == 'c' || c == 'C')) { fg_interrupt = 1; if (net_abort_flag) *net_abort_flag = 1; return; }
+    if (ctrl && (c == 's' || c == 'S')) return;
     uint32_t cp = (uint8_t)c;
     if (kb_ua && gui_active) {
         if (sc == 0x29) cp = shift ? '~' : '\'';
@@ -1277,7 +1283,7 @@ static void run(const char *cmd) {
              "  net static <ip> <mask> <gateway> <dns>\n"
              "  ping <host>    dns <host>\n"
              "  web <url>      show a web page as text (http:// or https://)\n"
-             "  get <url> <file>   download a file (up to 64 KB)\n"
+             "  get <url> <file>   download a file (up to 256 KB)\n"
              "  wifi           Wi-Fi state; scan, connect <name> [password], disconnect\n"
              "  wifi sim       simulated access point (there are no real Wi-Fi drivers yet)\n"
              "  lspci          list PCI devices\n"
@@ -1395,7 +1401,7 @@ static void run(const char *cmd) {
         __asm__ volatile("xor %%edx, %%edx\n mov $1, %%eax\n xor %%ecx, %%ecx\n div %%ecx"
                          : : : "eax", "ecx", "edx");
     } else if (!kstrcmp(cmd, "about")) {
-        puts("Freedom OS 1.6 - x86-64 teaching kernel (IRQ, paging, tasks, fs, ring 3, disk, GUI, network, TLS)\n");
+        puts("Freedom OS 1.7 - x86-64 teaching kernel (IRQ, paging, tasks, fs, ring 3, disk, GUI, network, TLS)\n");
     } else if (!kstrcmp(cmd, "reboot")) {
         autosync_wait();
         reboot();
@@ -1427,10 +1433,10 @@ void kernel_main(uint32_t magic, struct mbinfo *mbi) {
     mem_init(magic, mbi);
     sched_init();
     bar_fill(0x1F);
-    bar_put(1, "Freedom OS 1.6", 0x1F);
+    bar_put(1, "Freedom OS 1.7", 0x1F);
     fs_init();
     __asm__ volatile("sti");
-    puts("Freedom OS 1.6 booted. Type help.\n\n");
+    puts("Freedom OS 1.7 booted. Type help.\n\n");
     storage_init();
     net_init();
     if (net_if(IF_ETH)) { puts("Network: "); puts(net_if(IF_ETH)->model); puts(" (see help net)\n\n"); }

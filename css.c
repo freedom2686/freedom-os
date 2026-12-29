@@ -2,6 +2,7 @@
  * Дробові числа - цілими з фіксованою комою (x1000): ядро збирається без SSE. */
 #include "css.h"
 #include "html.h"
+#include "text.h"
 #include "klib.h"
 #include "mem.h"
 
@@ -984,8 +985,8 @@ static void transform(const struct env *e, struct style *st, const char *v) {
     }
 }
 static uint8_t alpha(const char *v) { int64_t x; const char *r = num(v, &x); if (!r) return 255; if (*r == '%') x /= 100; return (uint8_t)(x <= 0 ? 0 : x >= 1000 ? 255 : x * 255 / 1000); }
-static int mono(const char *v) {                             /* перший знайомий шрифт у списку моноширинний? */
-    for (const char *s = v; *s; s++) if (ks_ieqn(s, "mono", 4) || ks_ieqn(s, "courier", 7) || ks_ieqn(s, "consolas", 8) || ks_ieqn(s, "menlo", 5)) return 1; else if (ks_ieqn(s, "sans", 4) || ks_ieqn(s, "serif", 5) || ks_ieqn(s, "arial", 5)) return 0;
+static int mono(const char *v) {                             /* перший знайомий шрифт у списку */
+    for (const char *s = v; *s; s++) if (ks_ieqn(s, "fixel", 5)) return TF_FIXEL; else if (ks_ieqn(s, "arsenal", 7)) return TF_ARSENAL; else if (ks_ieqn(s, "mono", 4) || ks_ieqn(s, "courier", 7) || ks_ieqn(s, "consolas", 8) || ks_ieqn(s, "menlo", 5)) return TF_MONO; else if (ks_ieqn(s, "sans", 4) || ks_ieqn(s, "serif", 5) || ks_ieqn(s, "arial", 5)) return 0;
     return 0;
 }
 static void set_len(const struct env *e, struct len *o, const char *v) { struct len l; if (length(e, v, &l)) *o = l; }
@@ -1257,8 +1258,8 @@ static void ua(const struct node *n, struct style *st, const struct style *pa) {
     }
     case T_blockquote: case T_figure: vmargin(st, fs); st->m[1] = st->m[3] = plen(40); break;
     case T_dd: st->m[3] = plen(40); break;
-    case T_pre: case T_xmp: vmargin(st, fs); st->ws = WS_PRE; st->mono = 1; st->fs = fs * 13 / 16; break;
-    case T_code: case T_kbd: case T_samp: case T_tt: if (!pa->mono) { st->mono = 1; st->fs = fs * 13 / 16; } break;
+    case T_pre: case T_xmp: vmargin(st, fs); st->ws = WS_PRE; st->mono = TF_MONO; st->fs = fs * 13 / 16; break;
+    case T_code: case T_kbd: case T_samp: case T_tt: if (pa->mono != TF_MONO) { st->mono = TF_MONO; st->fs = fs * 13 / 16; } break;
     case T_center: st->align = AL_CENTER; break;
     case T_hr: vmargin(st, 8); st->bw[0] = 1; st->bs[0] = 1; st->bc[0] = 0xFFAAAAAA; st->bcset[0] = 1; break;
     case T_fieldset: for (int i = 0; i < 4; i++) { st->bw[i] = 1; st->bs[i] = 1; st->bc[i] = 0xFFAAAAAA; st->bcset[i] = 1; st->p[i] = plen(8); } vmargin(st, 4); break;

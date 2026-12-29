@@ -16,7 +16,7 @@ a TCP/IP network stack and a simple web browser.
 - ATA/IDE disk driver (`ata.c`) with a simple on-disk persistence format (`persist.c`) — the file system can be saved to and loaded from a real/virtual disk
 - Ring 3 user programs with a syscall interface over `int 0x80` (`user/`)
 - A built-in interactive shell (type commands at the prompt after boot)
-- Graphical desktop (`gui`) with windows, mouse, files, notes and Ukrainian input
+- Graphical desktop (`gui`) with windows, right-click menus, files, notes, a calculator, a painting program and Ukrainian input — see below
 - Ethernet (Intel e1000/e1000e, Realtek RTL8139) with ARP, IPv4, ICMP, UDP, DHCP, DNS and a TCP client
 - TLS 1.2 (ECDHE/X25519 + AES-128-GCM, RSA/ECDSA-P256/P384 certificates, ~24 embedded root CAs) — see below
 - Web browser in the desktop: HTML, CSS, JavaScript, PNG/JPEG/GIF/BMP pictures, HTTP and HTTPS; `web` (text only) and `get` in the shell
@@ -121,13 +121,35 @@ and take the rest of the line as their argument.
 | `ping <host>` | check whether a host answers |
 | `dns <host>` | look up the IP address of a name |
 | `web <url>` | print a web page as text (`http://` or `https://`) |
-| `get <url> <file>` | download a file (up to 64 KB, `http://` or `https://`) |
+| `get <url> <file>` | download a file (up to 256 KB, `http://` or `https://`) |
 | `wifi` | Wi-Fi state |
 | `wifi scan`, `wifi connect <name> [password]`, `wifi disconnect` | use a wireless network |
 | `wifi sim [off]` | turn the simulated radio and access points on or off |
 | `lspci` | list PCI devices (vendor:device IDs) |
 
 Ctrl+C cancels a running network command.
+
+## Desktop
+
+Type `gui` in the shell. The **Freedom OS** button on the taskbar opens the menu:
+
+| Program | What it does |
+|---|---|
+| **Браузер** | web browser, see the next section |
+| **Файли** | folders and files; double-click opens a text in Notes and a picture in Paint |
+| **Блокнот** | text editor; Ctrl+S saves |
+| **Калькулятор** | decimal arithmetic without binary rounding errors (0.1 + 0.2 is exactly 0.3), percent, up to 15 digits; works from the keyboard too |
+| **Малювальник** | 640x400 sheet: pencil, eraser, line, rectangle, ellipse, fill, 4 widths, 18 colours, 6 steps of undo (Ctrl+Z). Saves PNG to `/home/user`; opens PNG, JPEG, GIF, BMP, WebP and ICO |
+| **Вигляд** | desktop font (Fixel, Arsenal or Roboto) and one of four wallpapers; the choice is kept in `/home/user/.look` |
+
+The right mouse button opens a menu for whatever is under the pointer: the
+desktop, a window title, a taskbar button, a file, text, a drawing, a link.
+Ctrl+C and Ctrl+V copy and paste text between the calculator, Notes and the
+address bar (in Notes, Ctrl+C copies the whole text: there is no selection yet).
+Alt+Shift switches between English and Ukrainian input.
+
+A file can be up to 256 KB. Files survive a reboot only if the disk has been
+formatted for Freedom OS (`format yes`).
 
 ## Browser
 
@@ -159,8 +181,8 @@ Everything is written from scratch for this kernel:
 - GET and POST forms, and **cookies** (`cookie.c`): kept in memory until shutdown
   and never sent to, or accepted from, other sites embedded in a page
 
-The fonts are cut-down copies of Roboto and DejaVu Sans Mono; see
-`fonts/README.txt` for their licences.
+The fonts are cut-down copies of Roboto, Fixel, Arsenal and DejaVu Sans Mono;
+see `fonts/README.txt` for their licences.
 
 Not supported: video and sound, AVIF, web fonts and icon fonts, JavaScript
 modules (`import`/`export`), `<canvas>`, CSS animations (only their final state
@@ -312,6 +334,9 @@ roots.c, roots_data.h    embedded trusted root CA certificates
 rtc.c                    CMOS real-time clock (for certificate expiry checks)
 tls.c                    TLS 1.2 client: record layer, ECDHE handshake, AES-GCM
 http.c, html.c           HTTP/HTTPS client, HTML parser and text layout
+ui.c                     shared look of the windows: text, buttons, icons, mouse pointers, clipboard
+apps.c, calc.c           calculator and painting windows; calculator arithmetic
+png.c                    PNG encoder (with DEFLATE compression)
 browser.c, netui.c       browser window, network window
 page.c                   a live page: load order, events, forms, scripts <-> window
 dom.c, css.c, layout.c   HTML tree, style sheets, layout into a list of things to draw

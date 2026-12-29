@@ -5,10 +5,12 @@
 #include "klib.h"
 #include "mem.h"
 
-extern const uint8_t font_sans[], font_sans_end[], font_bold[], font_bold_end[], font_mono[], font_mono_end[];
+extern const uint8_t font_sans[], font_sans_end[], font_bold[], font_bold_end[], font_mono[], font_mono_end[], font_fixel[], font_fixel_end[], font_fixelb[], font_fixelb_end[],
+    font_arsenal[], font_arsenal_end[], font_arsenalb[], font_arsenalb_end[];
 
 struct face { const uint8_t *d, *e; uint32_t glyf, loca, hmtx, cmap; int upem, asc, desc, gap, nh, ng, longloca; };
-static struct face faces[3];
+enum { F_SANS, F_BOLD, F_MONO, F_FIXEL, F_FIXELB, F_ARSENAL, F_ARSENALB, FACES };
+static struct face faces[FACES];
 static int ready;
 
 static int s16(const uint8_t *p) { return (int16_t)get16(p); }
@@ -28,10 +30,12 @@ static void open_face(struct face *f, const uint8_t *d, const uint8_t *e) {
 }
 static void init(void) {
     uint32_t f = irq_save();
-    if (!ready) { open_face(&faces[0], font_sans, font_sans_end); open_face(&faces[1], font_bold, font_bold_end); open_face(&faces[2], font_mono, font_mono_end); ready = 1; }
+    static const struct { const uint8_t *d, *e; } src[FACES] = { { font_sans, font_sans_end }, { font_bold, font_bold_end }, { font_mono, font_mono_end }, { font_fixel, font_fixel_end }, { font_fixelb, font_fixelb_end },
+        { font_arsenal, font_arsenal_end }, { font_arsenalb, font_arsenalb_end } };
+    if (!ready) { for (int i = 0; i < FACES; i++) open_face(&faces[i], src[i].d, src[i].e); ready = 1; }
     irq_restore(f);
 }
-static const struct face *face(int fl) { if (!ready) init(); return &faces[fl & TF_MONO ? 2 : fl & TF_BOLD ? 1 : 0]; }
+static const struct face *face(int fl) { if (!ready) init(); int b = fl & TF_BOLD; return &faces[fl & TF_MONO ? F_MONO : fl & TF_FIXEL ? F_FIXEL + b : fl & TF_ARSENAL ? F_ARSENAL + b : F_SANS + b]; }
 
 static int gid(const struct face *f, uint32_t cp) {          /* cmap, формат 4 */
     const uint8_t *t = f->d + f->cmap;
@@ -52,7 +56,7 @@ static int adv_units(const struct face *f, int g) { if (g >= f->nh) g = f->nh - 
 static const struct face *pick(int fl, uint32_t cp, int *g) {
     const struct face *f = face(fl), *q = f;
     if ((*g = gid(f, cp))) return f;
-    if (f != &faces[0] && (*g = gid(q = &faces[0], cp))) return q;
+    if (f != &faces[F_SANS + (fl & TF_BOLD)] && (*g = gid(q = &faces[F_SANS + (fl & TF_BOLD)], cp))) return q;
     if (f != &faces[2] && (*g = gid(q = &faces[2], cp))) return q;
     return f;
 }
@@ -146,7 +150,7 @@ static uint32_t cached;
 void txt_flush(void) { for (int i = 0; i < GHASH; i++) { for (struct glyph *g = cache[i], *n; g; g = n) { n = g->next; kfree(g); } cache[i] = 0; } cached = 0; }
 
 static struct glyph *get(uint32_t cp, int fl, int size, int sub) {      /* sub - зсув у чвертях пікселя */
-    uint32_t key = cp | (uint32_t)size << 16 | (uint32_t)sub << 27 | (uint32_t)fl << 29, h = (key * 2654435761u) >> 22;
+    uint32_t key = cp | (uint32_t)size << 16 | (uint32_t)sub << 25 | (uint32_t)fl << 27, h = (key * 2654435761u) >> 22;
     for (struct glyph *g = cache[h]; g; g = g->next) if (g->key == key) return g;
     int g; const struct face *f = pick(fl, cp, &g);
     int asc = (f->asc * size + f->upem - 1) / f->upem + 2, H = asc + (f->desc * size + f->upem - 1) / f->upem + 2, W = adv_units(f, g) * size / f->upem + size / 2 + 6;

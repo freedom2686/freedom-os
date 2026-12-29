@@ -152,7 +152,7 @@ static void cut_items(struct lay *L, uint32_t n) { struct view *v = L->v; while 
 static void madd(struct flow *f, int m) { if (m > f->mp) f->mp = m; if (m < f->mn) f->mn = m; }
 static void commit(struct flow *f) { f->y += f->mp + f->mn; f->mp = f->mn = 0; }
 
-static int fl_of(const struct style *st) { return (st->bold ? TF_BOLD : 0) | (st->mono ? TF_MONO : 0) | (st->italic ? TF_ITALIC : 0); }
+static int fl_of(const struct style *st) { return (st->bold ? TF_BOLD : 0) | st->mono | (st->italic ? TF_ITALIC : 0); }
 static int asc_of(const struct style *st) { int a, d, l; txt_metrics(fl_of(st), st->fs, &a, &d, &l); return a; }
 static int font_h(const struct style *st) { int a, d, l; txt_metrics(fl_of(st), st->fs, &a, &d, &l); return a + d; }
 static int line_h(const struct style *st) { int a, d, l; if (st->lh) return st->lh; txt_metrics(fl_of(st), st->fs, &a, &d, &l); return l; }

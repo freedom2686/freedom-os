@@ -1,10 +1,15 @@
-Fonts built into the kernel for the browser. They were made with tools/subsetfonts.py from the
+Fonts built into the kernel for the desktop and the browser. They were made with tools/subsetfonts.py from the
 original fonts: only Latin, Cyrillic, Greek, punctuation and some symbols were kept, and hinting
 and layout tables were removed.
 
 sans.ttf, bold.ttf   from Roboto Regular and Roboto Bold, Copyright 2011 Google Inc.
                      Licensed under the Apache License, Version 2.0:
                      see LICENSE-Apache-2.0.txt
+fixel.ttf, fixelb.ttf      from Fixel Text Regular and SemiBold, Copyright (c) 2023 MacPaw Way Ltd.
+                     SIL Open Font License 1.1: see OFL-Fixel.txt
+arsenal.ttf, arsenalb.ttf  from Arsenal Regular and Bold by Andrij Shevchenko, Copyright 2012 The
+                     Arsenal Project Authors (andrij.design@gmail.com).
+                     SIL Open Font License 1.1: see OFL-Arsenal.txt
 mono.ttf             from DejaVu Sans Mono. Copyright (c) 2003 by Bitstream, Inc. All Rights
                      Reserved. Bitstream Vera is a trademark of Bitstream, Inc. DejaVu changes
                      are in public domain. Licence text:

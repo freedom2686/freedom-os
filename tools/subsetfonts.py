@@ -1,5 +1,5 @@
 """Готує fonts/*.ttf: лишає латиницю, кирилицю, грецьку й розділові знаки, прибирає підказки та зайві таблиці.
-Потрібен fonttools. Запуск: python tools/subsetfonts.py <каталог з Roboto-Regular.ttf, Roboto-Bold.ttf, DejaVuSansMono.ttf>"""
+Потрібен fonttools. Запуск: python tools/subsetfonts.py <каталог з оригіналами шрифтів, імена - нижче>"""
 import os, sys
 from fontTools import subset
 from fontTools.ttLib import TTFont
@@ -8,7 +8,8 @@ RANGES = [(0x20, 0x17F), (0x192, 0x192), (0x218, 0x21B), (0x2C6, 0x2DD), (0x384,
           (0x20A0, 0x20BF), (0x2105, 0x2105), (0x2113, 0x2116), (0x2122, 0x2122), (0x2190, 0x2195), (0x21BA, 0x21BB), (0x2302, 0x2302), (0x2202, 0x2265), (0x2500, 0x25CF), (0x2713, 0x2717)]
 src, dst = sys.argv[1], os.path.join(os.path.dirname(__file__), '..', 'fonts')
 os.makedirs(dst, exist_ok=True)
-for a, b in (('Roboto-Regular.ttf', 'sans.ttf'), ('Roboto-Bold.ttf', 'bold.ttf'), ('DejaVuSansMono.ttf', 'mono.ttf')):
+for a, b in (('Roboto-Regular.ttf', 'sans.ttf'), ('Roboto-Bold.ttf', 'bold.ttf'), ('DejaVuSansMono.ttf', 'mono.ttf'),
+             ('FixelText-Regular.ttf', 'fixel.ttf'), ('FixelText-SemiBold.ttf', 'fixelb.ttf'), ('Arsenal-Regular.ttf', 'arsenal.ttf'), ('Arsenal-Bold.ttf', 'arsenalb.ttf')):
     o = subset.Options()
     o.hinting = False; o.layout_features = []; o.name_IDs = [0, 1, 2, 13, 14]; o.notdef_outline = True; o.legacy_cmap = False
     o.drop_tables += ['GSUB', 'GPOS', 'GDEF', 'DSIG', 'LTSH', 'VDMX', 'hdmx', 'gasp', 'kern', 'FFTM', 'post']

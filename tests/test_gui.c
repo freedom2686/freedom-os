@@ -5,12 +5,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../gui.c"
+#include "../layout.h"
+#include "../svg.h"
 
 #define SW 1024
 #define SH 768
-#define STEPS 2500
+#define STEPS 6000
 static uint32_t screen[SW * SH], copy[SW * SH];
-static uint8_t heap_mem[16 << 20];
+static uint8_t heap_mem[32 << 20];
 
 /* ---- заглушки ядра ---- */
 int gui_active = 0;
@@ -31,7 +33,13 @@ int  kb_is_ua(void) { return ua; }
 uint32_t sched_now(void) { return now_ticks; }
 void sched_wake(int id, int urgent) { (void)id; (void)urgent; }
 int  task_current(void) { return 1; }
-int  task_create(const char *n, void (*fn)(void *), void *arg) { (void)n; (void)fn; (void)arg; return 1; }
+int  task_create_big(const char *n, void (*fn)(void *), void *arg, uint32_t size) { (void)n; (void)fn; (void)arg; (void)size; return 1; }
+struct bitmap *anim_at(const struct anim *a, uint32_t t) { (void)a; (void)t; return 0; }      /* сторінок тут немає */
+struct bitmap *svg_draw(const uint8_t *d, uint32_t n, int w, int h) {       /* замість значків - напівпрозорий візерунок */
+    struct bitmap *b = bm_new(w, h);
+    for (int i = 0; b && i < w * h; i++) b->px[i] = (uint32_t)((i * 7 + (int)n) % 256) << 24 | (d[5] * 0x30507u ^ (uint32_t)i * 0x111);
+    return b;
+}
 const struct task *task_get(int id) { (void)id; return 0; }
 uint32_t ata_sectors(void) { return 0; }
 const char *ata_model(void) { return ""; }
@@ -57,6 +65,9 @@ int  browser_move(int x, int y, int down) {
 void browser_key(uint8_t b) { br_state += b; }
 void browser_wheel(int dz) { br_state += 4 * dz; }
 int  browser_tick(void) { int d = br_dirty; br_dirty = 0; return d; }
+int  browser_cursor(void) { return br_state % 3; }
+int  browser_link_at(int x, int y, char *o, uint32_t max) { (void)y; (void)max; strcpy(o, "http://a/"); return x & 1; }
+void browser_action(int a, const char *link) { (void)link; br_state += a; }
 const char *browser_title(void) { return br_state & 4 ? "Сторінка" : 0; }
 void netui_open(void) { }
 void netui_draw(int x, int y, int w, int h) { gfx_rect(x, y, w, h, net_on ? 0xF4F4F4 : 0xE0E0E0); }
@@ -96,21 +107,30 @@ static int rnd(int n) { return rand() % n; }
 
 static void random_event(void) {
     static int btn = 0;
-    switch (rnd(12)) {
+    switch (rnd(14)) {
     case 0: case 1: case 2: mouse(rnd(81) - 40, rnd(81) - 40, btn); break;
     case 3: mouse(rnd(SW) - mx, rnd(SH) - my, btn); break;                       /* далекий стрибок, зокрема за край */
     case 4: btn ^= 1; mouse(0, 0, btn); break;
     case 5:                                                                       /* прицільно: меню, кнопки, краї вікон */
         if (rnd(3) == 0) mouse(20 - mx, SH - 10 - my, btn);
-        else if (menu_open) mouse(60 - mx, SH - TASK_H - MENU_H + 10 + rnd(MENU_N - 1) * MENU_ITEM - my, btn);
+        else if (menu.kind) { mouse(menu.x + 30 - mx, menu.y + 10 + rnd(menu.n * 30) - my, btn); if (menu.hover >= 0 && menu.it[menu.hover].cmd == C_REBOOT) return; }
         else if (nz) {
             const struct win *w = &wins[zo[rnd(nz)]];
             int px[] = { btn_x(w, rnd(3)) + 8, w->x + 1, w->x + w->w - 2, w->x + 60 }, i = rnd(4);
             mouse(px[i] - mx, (i == 0 || i == 3 ? w->y + 10 : w->y + w->h - 2) - my, btn);
         }
-        btn ^= 1; mouse(0, 0, btn);
+        btn ^= rnd(3) ? 1 : 2; mouse(0, 0, btn);
         break;
-    case 6: gui_key_push((uint8_t)(rnd(10) ? 'a' + rnd(26) : "\n\b\x13\x1b"[rnd(4)])); break;
+    case 12: case 13:                                                             /* намалювати щось у малювальнику, понатискати калькулятор */
+        for (int i = 0; i < nz; i++) if (wins[zo[i]].kind == K_PAINT || wins[zo[i]].kind == K_CALC || wins[zo[i]].kind == K_LOOK) {
+            const struct win *w = &wins[zo[i]];
+            mouse(w->x + rnd(w->w) - mx, w->y + 40 + rnd(rnd(2) ? 90 : w->h - 40) - my, 0); mouse(0, 0, 1); if (rnd(2)) return;
+            for (int k = rnd(4); k; k--) mouse(rnd(301) - 150, rnd(201) - 100, 1);
+            btn = 1;
+            break;
+        }
+        break;
+    case 6: gui_key_push((uint8_t)(rnd(4) ? 'a' + rnd(26) : "\n\b\x13\x1b\x0e\x16\x1a+7*="[rnd(11)])); break;
     case 7: {                                                                     /* вивід у консоль */
         int x = rnd(CON_W), y = rnd(CON_H);
         cells[y][x].cp = (uint16_t)('A' + rnd(26)); cells[y][x].attr = (uint8_t)rnd(256);
@@ -136,7 +156,7 @@ static void check_mouse_cost(void) {
     if (phase > 2) {
         int n = 0;
         for (int i = 0; i < SW * SH; i++) { if (screen[i] != POISON) n++; else screen[i] = copy[i]; }
-        if (n == 0 || n > 2 * 17 * 17) { printf("  %d pixels\n", n); fail("mouse move must redraw only the cursor"); }
+        if (n == 0 || n > 2 * CUR_MAX * CUR_MAX) { printf("  %d pixels\n", n); fail("mouse move must redraw only the cursor"); }
         check_full();
     }
     memcpy(copy, screen, sizeof screen);

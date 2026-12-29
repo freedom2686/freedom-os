@@ -4,6 +4,7 @@
 #include <string.h>
 #include "../img.h"
 #include "../inflate.h"
+#include "../png.h"
 #include "imgs_gen.h"
 
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); exit(1); } } while (0)
@@ -73,4 +74,16 @@ static void fuzz(void) {
     for (int it = 0; it < 30000; it++) { uint8_t b[64], o[300]; int ok; for (int i = 0; i < 64; i++) b[i] = (uint8_t)rand(); uint8_t *e = malloc(64); memcpy(e, b, 64); CHECK(inflate_raw(e, 64, o, sizeof o, &ok) <= sizeof o); free(e); }
     printf("images: fuzz ok\n");
 }
-int main(void) { srand(7); good(); scale(); gz(); fuzz(); return 0; }
+static void encode(void) {                                    /* png_encode -> img_decode: ті самі пікселі */
+    for (int it = 0; it < 60; it++) {
+        int w = 1 + rand() % 300, h = 1 + rand() % 200, kind = it % 4; uint32_t *px = malloc((size_t)w * h * 4), n;
+        for (int i = 0; i < w * h; i++) { int x = i % w, y = i / w; px[i] = kind == 0 ? 0xFFFFFF : kind == 1 ? (uint32_t)rand() & 0xFFFFFF : kind == 2 ? (uint32_t)(x * 255 / w) << 16 | (uint32_t)(y * 255 / h) : (x / 20 + y / 17) % 3 ? 0x2563EB : 0xFFD700; }
+        uint8_t *p = png_encode(px, w, h, &n), *e = malloc(n); CHECK(p); memcpy(e, p, n); free(p);
+        struct image im; CHECK(!img_decode(e, n, 0, 0, &im) && im.w == w && im.h == h && !im.truncated);
+        for (int i = 0; i < w * h; i++) CHECK(im.fr[0]->px[i] == (px[i] | 0xFF000000u));
+        CHECK(kind != 0 || n < 1200); CHECK(kind != 3 || n < (uint32_t)(w * h) / 8 + 400);
+        img_free(&im); free(e); free(px);
+    }
+    printf("png encoder ok\n");
+}
+int main(void) { srand(7); encode(); good(); scale(); gz(); fuzz(); return 0; }

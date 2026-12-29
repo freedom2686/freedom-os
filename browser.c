@@ -7,6 +7,7 @@
 #include "paint.h"
 #include "text.h"
 #include "cookie.h"
+#include "ui.h"
 #include "html.h"
 #include "http.h"
 #include "net.h"
@@ -37,7 +38,7 @@ static volatile int ask, ask_y;           /* команда сторінки в�
 static char ask_arg[URL_MAX], *ask_post;
 static int task_id = -1;
 enum { EV_CLICK, EV_HOVER, EV_KEY, EV_SCROLL };
-static struct { int kind, x, y; char key[12]; } evq[32];
+static struct { int kind, x, y; char key[12]; } evq[512];
 static volatile uint32_t ev_w = 0, ev_r = 0;
 
 /* ---- стан вікна (лише задача gui) ---- */
@@ -240,7 +241,7 @@ static struct web *load(const char *url, const char *post, const char *page) {  
 static int events(void) {                               /* скільки подій передано сторінці */
     int n = 0;
     while (ev_r != ev_w && gen == req_gen) {
-        uint32_t i = ev_r % 32;
+        uint32_t i = ev_r % 512;
         int k = evq[i].kind, x = evq[i].x, y = evq[i].y; char key[12];
         memcpy(key, evq[i].key, sizeof key);
         ev_r++;
@@ -319,9 +320,9 @@ static void loader(void *arg) {
 static int loading(void) { return done_gen != req_gen; }
 static void push(int kind, int x, int y, const char *key) {
     uint32_t f = irq_save();
-    if (kind == EV_HOVER && ev_w != ev_r && evq[(ev_w - 1) % 32].kind == EV_HOVER) ev_w--;      /* рухи миші зливаємо в один */
-    if (ev_w - ev_r < 32) {
-        uint32_t i = ev_w % 32;
+    if (kind == EV_HOVER && ev_w != ev_r && evq[(ev_w - 1) % 512].kind == EV_HOVER) ev_w--;      /* рухи миші зливаємо в один */
+    if (ev_w - ev_r < 512) {
+        uint32_t i = ev_w % 512;
         evq[i].kind = kind; evq[i].x = x; evq[i].y = y; ks_cpy(evq[i].key, key, sizeof evq[i].key);
         ev_w++;
     }
@@ -450,14 +451,9 @@ int browser_tick(void) {
 
 /* ================= малювання ================= */
 static struct surf canvas(void) { struct surf s; s.px = gfx_surface(&s.x0, &s.y0, &s.x1, &s.y1); s.w = gfx_w(); return s; }
-static int text_w(const char *t, int fl, int size) { return (txt_width(fl, size, t, (uint32_t)strlen(t)) + 63) >> 6; }
-static int text_at(int x, int base, const char *t, int fl, int size, uint32_t c) { struct surf s = canvas(); return paint_text(&s, x, base, t, (uint32_t)strlen(t), fl, size, c); }
-static void pill(int x, int y, int w, int h, int r, uint32_t argb) { struct surf s = canvas(); paint_round(&s, x, y, w, h, r, argb); }
 static void btn(int x, int y, int w, int h, const char *t, int size, uint32_t bg, uint32_t fg) {
-    int a, d, l;
-    txt_metrics(0, size, &a, &d, &l);
-    if (bg >> 24) pill(x, y, w, h, h / 2, bg);
-    text_at(x + (w - text_w(t, 0, size)) / 2, y + (h + a - d) / 2, t, 0, size, fg);
+    if (bg >> 24) ui_round(x, y, w, h, h / 2, bg);
+    ui_text(x + (w - ui_text_w(t, size, 0)) / 2, ui_mid(y, h, size), t, size, 0, fg);
 }
 #define X_BACK 8
 #define X_LOAD 44
@@ -519,19 +515,19 @@ void browser_draw(int cx, int cy, int cw, int ch) {
     btn(cx + js_x(cw), cy + 7, JS_W, 28, "JS", 13, js_on ? 0xFF2563EB : 0xFFE2E8F2, js_on ? 0xFFFFFF : 0x64748B);
 
     int ux = cx + X_URL, uw = eng_x(cw) - X_URL - 8;
-    if (editing) pill(ux - 2, cy + 4, uw + 4, 34, 17, 0xFF93B8FA);
-    pill(ux, cy + 6, uw, 30, 15, 0xFFFFFFFF);
-    int tw = text_w(input, 0, 14), tx = ux + 16, base = cy + 26, sec = !editing && ks_ieqn(cur_url, "https:", 6) && !loading() && ilen && view && !ks_eq(view->title, "Помилка") && !ks_eq(view->title, "Google не відповів");
+    if (editing) ui_round(ux - 2, cy + 4, uw + 4, 34, 17, 0xFF93B8FA);
+    ui_round(ux, cy + 6, uw, 30, 15, 0xFFFFFFFF);
+    int tw = ui_text_w(input, 14, 0), tx = ux + 16, base = cy + 26, sec = !editing && ks_ieqn(cur_url, "https:", 6) && !loading() && ilen && view && !ks_eq(view->title, "Помилка") && !ks_eq(view->title, "Google не відповів");
     if (sec) {                                          /* замочок: з'єднання захищене */
-        pill(tx + 1, cy + 14, 8, 10, 4, 0xFF15803D); pill(tx + 3, cy + 16, 4, 8, 2, 0xFFFFFFFF); pill(tx - 1, cy + 19, 12, 9, 2, 0xFF15803D);
+        ui_round(tx + 1, cy + 14, 8, 10, 4, 0xFF15803D); ui_round(tx + 3, cy + 16, 4, 8, 2, 0xFFFFFFFF); ui_round(tx - 1, cy + 19, 12, 9, 2, 0xFF15803D);
         tx += 18;
     }
     gfx_clip(ux + 12, cy + 6, uw - 24, 30);
     if (editing && tw > uw - 40) tx -= tw - (uw - 40);          /* видно кінець, де курсор */
     if (editing && sel_all && ilen) gfx_rect(tx, cy + 12, tw, 19, 0xBBD3FF);
-    if (!ilen && !editing) text_at(tx, base, "Адреса або пошук", 0, 14, 0x94A3B8);
-    int ex = text_at(tx, base, input, 0, 14, 0x1F2937);
-    if (editing && ((sched_now() / 50) & 1)) gfx_rect(ex, cy + 12, 1, 19, 0x111111);
+    if (!ilen && !editing) ui_text(tx, base, "Адреса або пошук", 14, 0, 0x94A3B8);
+    int ex = ui_text(tx, base, input, 14, 0, 0x1F2937);
+    if (editing && ui_caret) gfx_rect(ex, cy + 12, 1, 19, 0x111111);
 
     int py = cy + BAR_H;
     gfx_clip(cx, py, view_w, view_h);
@@ -540,7 +536,7 @@ void browser_draw(int cx, int cy, int cw, int ch) {
     if (alert[0]) draw_alert(cx, py);
     gfx_clip(cx, cy, cw, ch);
     gfx_rect(cx + view_w, py, SB_W, view_h, 0xF1F4F9);
-    if (max_scroll()) { int y, h; sb_geometry(&y, &h); pill(cx + view_w + 3, py + y + 2, SB_W - 6, h - 4, (SB_W - 6) / 2, sb_drag ? 0xFF64748B : 0xFFB6C0CF); }
+    if (max_scroll()) { int y, h; sb_geometry(&y, &h); ui_round(cx + view_w + 3, py + y + 2, SB_W - 6, h - 4, (SB_W - 6) / 2, sb_drag ? 0xFF64748B : 0xFFB6C0CF); }
 
     int sy = cy + ch - STAT_H;
     static char s[URL_MAX + 200];
@@ -562,7 +558,7 @@ void browser_draw(int cx, int cy, int cw, int ch) {
         if (js_errors) { ks_cat(s, ". Помилок скриптів: ", sizeof s); ks_catu(s, (uint32_t)js_errors, sizeof s); ks_cat(s, " (див. about:log)", sizeof s); }
     }
     gfx_clip(cx, sy, cw - 20, STAT_H);
-    text_at(cx + 10, sy + 16, s, 0, 13, 0x64748B);
+    ui_text(cx + 10, sy + 16, s, 13, 0, 0x64748B);
 }
 
 /* ================= миша і клавіатура ================= */
@@ -613,7 +609,37 @@ void browser_press(int x, int y) {
     touched = 1;
     if (!loading()) push(EV_CLICK, x, y - BAR_H + scroll, "");
 }
+static int last_x, last_y;
+int browser_cursor(void) {
+    if (hover >= 0) return 1;
+    return last_y < BAR_H && last_y >= 0 && last_x >= X_URL && last_x < eng_x(view_w + SB_W) - 8 ? 2 : 0;
+}
+int browser_link_at(int x, int y, char *o, uint32_t max) {
+    int l = link_at(x, y); char *t = kmalloc(URL_MAX); int ok = 0;
+    if (t && l >= 0 && (uint32_t)l < view->nl && !url_join(cur_url, view->lpool + view->links[l], t) && strlen(t) < max) { ks_cpy(o, t, max); ok = 1; }
+    kfree(t);
+    return ok;
+}
+void browser_action(int a, const char *link) {
+    alert[0] = 0;
+    switch (a) {
+    case BA_BACK: back(); break;
+    case BA_RELOAD: if (!loading()) request(cur_url); break;
+    case BA_HOME: go("about:home"); break;
+    case BA_LINK: go(link); break;
+    case BA_COPYLINK: ks_cpy(ui_clip, link, sizeof ui_clip); break;
+    case BA_COPYURL: ks_cpy(ui_clip, cur_url, sizeof ui_clip); break;
+    case BA_PASTE: {
+        uint32_t n = 0;
+        for (const char *c = ui_clip; *c && *c != '\n' && n + 1 < URL_MAX; c++) if ((uint8_t)*c >= 32) input[n++] = *c;
+        input[n] = 0; ilen = n;
+        submit();
+        break;
+    }
+    }
+}
 int browser_move(int x, int y, int down) {
+    last_x = x; last_y = y;
     int s0 = scroll, h0 = hover, d0 = sb_drag;
     if (sb_drag) sb_move(y);                 /* і коли кнопку вже відпущено: врахувати останню позицію */
     if (!down) sb_drag = 0;
@@ -627,6 +653,11 @@ void browser_key(uint8_t b) {
     static char part[8]; static int np = 0;
     if (alert[0]) { if (b == '\n' || b == 27 || b == ' ') alert[0] = 0; return; }
     if (b == GK_F5) { if (!loading()) request(cur_url); return; }
+    if (b == GK_COPY) { ks_cpy(ui_clip, editing ? input : cur_url, sizeof ui_clip); return; }
+    if (b == GK_PASTE) {                                /* в адресний рядок або в поле сторінки - ніби набрано з клавіатури */
+        for (const char *c = ui_clip; *c && *c != '\n'; c++) if ((uint8_t)*c >= 32 && *c != 127) browser_key((uint8_t)*c);
+        return;
+    }
     if (!editing) {                                     /* сторінці: у поле вводу чи обробникам клавіш */
         static const char *const nm[] = { 0, "ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End" };
         const char *k = b >= GK_UP && b <= GK_END ? nm[b] : b == 0x08 ? "Backspace" : b == '\n' ? "Enter" : b == 27 ? "Escape" : 0;
