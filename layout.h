@@ -24,6 +24,7 @@ struct rimg {
     struct anim *sc[3]; int sw[3], sh[3], used[3];        /* готові копії */
 };
 int  rimg_open(struct rimg *r, uint8_t *data, uint32_t n);      /* забирає data (kmalloc) собі; 0 = формат знайомий */
+extern size_t web_memory;                                 /* скільки пам'яті може зайняти сторінка разом із картинками (задає вікно браузера) */
 struct anim *rimg_scaled(struct rimg *r, int w, int h);   /* нове посилання або 0 */
 void rimg_trim(struct rimg *r);                           /* викинути копії, яких остання розкладка не просила */
 void rimg_free(struct rimg *r);                           /* пам'ять картинки; сам запис - у пулі */
@@ -36,6 +37,7 @@ struct ditem {
     uint16_t r[4];                                        /* радіуси кутів: лівий верхній і далі за годинниковою стрілкою */
     struct node *node;                                    /* чия це ділянка; користується лише задача браузера */
     int link, z;                                          /* номер у view.links або -1 */
+    uint8_t nohit;                                        /* pointer-events: none - миша бачить те, що під елементом */
     uint8_t kind, deco, alpha, main;                      /* deco: 1 підкреслення, 2 закреслення; main: рамка елемента, до якої дописують тінь і фон */
     uint32_t color, bg;                                   /* 0xAARRGGBB; 0 - прозоро */
     union {

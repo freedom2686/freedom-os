@@ -4,9 +4,17 @@
 struct fbinfo { uintptr_t addr; uint32_t pitch, w, h; uint8_t bpp, type; };   /* кадровий буфер від завантажувача */
 enum { GFX_OK = 0, GFX_ENODEV = -1, GFX_EFORMAT = -2, GFX_ENOMEM = -3, GFX_ENOPAGING = -4 };
 
-int  gfx_init(const struct fbinfo *fb);    /* fb = 0: самі вмикаємо режим 1024x768 (Bochs/QEMU VBE) */
+int  gfx_init(const struct fbinfo *fb);    /* fb = 0: самі вмикаємо режим 1024x768 (Bochs/QEMU VBE), далі його можна змінити */
 void gfx_exit(void);                       /* повернутись у текстовий режим (якщо можливо) */
 int  gfx_can_exit(void);
+/* Роздільна здатність можна змінювати на ходу лише на відеокарті з Bochs VBE (QEMU, VirtualBox) */
+struct gfx_mode { uint16_t w, h; };
+#define GFX_MODES 6
+#define GFX_MAX_W 1920
+#define GFX_MAX_H 1080
+extern const struct gfx_mode gfx_modes[GFX_MODES];
+int  gfx_can_set_mode(int w, int h);       /* 1 - відеокарта вміє такий режим і відеопам'яті вистачає */
+int  gfx_set_mode(int w, int h);           /* GFX_OK; при помилці лишається попередній режим. Вміст екрана стирається */
 int  gfx_w(void);
 int  gfx_h(void);
 uint32_t *gfx_surface(int *x0, int *y0, int *x1, int *y1);      /* задній буфер (gfx_w() пікселів у рядку) і поточні межі малювання */

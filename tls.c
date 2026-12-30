@@ -10,7 +10,7 @@
 #include "rsa.h"
 #include "p256.h"
 #include "roots.h"
-#include "rtc.h"
+#include "clock.h"
 #include "klib.h"
 #include "mem.h"
 #include "sched.h"
@@ -39,7 +39,7 @@ struct tls_conn {
     uint8_t msg[9000];                          /* буфер для handshake-повідомлень (Certificate - найбільше) */
     struct x509_cert chain[MAX_CHAIN];          /* ~1.3 КБ кожен - занадто багато для стека задачі (8 КБ) */
 };
-#define TLS_N 4                                 /* браузер тримає до двох відкритими про запас (http.c) */
+#define TLS_N 9                                 /* браузер тримає до шести відкритими про запас (http.c) */
 static struct tls_conn conns[TLS_N];
 
 /* ================= запис (рівень TLS record) ================= */
@@ -226,7 +226,7 @@ static int do_handshake(struct tls_conn *c, const char *hostname, uint32_t timeo
     }
     if (!nchain || off != mlen) return TLS_EPROTO;
     if (!x509_hostname_match(&chain[0], hostname)) return TLS_EHOSTNAME;
-    uint32_t now = rtc_now_unix();
+    uint32_t now = clock_now_unix();
     if (now) {                                               /* без годинника дати не перевіряємо (краще, ніж випадково відмовити) */
         for (int i = 0; i < nchain; i++) {
             if (!x509_time_check(chain[i].nb_tag, chain[i].nb, chain[i].nb_len, now, 0)) return TLS_EEXPIRED;

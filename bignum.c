@@ -1,4 +1,4 @@
-/* Прості (не найшвидші) операції з великими числами: лише множення і бінарне ділення, без Монтгомері.
+/* Прості операції з великими числами: множення "у стовпчик" і ділення словами, без Монтгомері.
  * Застосовується до публічних значень (перевірка підписів, протокол Діффі-Геллмана), не до секретних
  * RSA-експонент - час виконання не приховуємо. */
 #include "bignum.h"
@@ -48,17 +48,44 @@ void bn_mul(uint32_t *r, const uint32_t *a, const uint32_t *b, int nw) {
     }
 }
 
-/* r (nw слів) = a (awords слів) mod m (nw слів, ненульовий): побітове довге ділення, старший біт a - перший.
- * Доведення коректності кроку: інваріант 0<=r<m; value=2r+bit<2m (<2^(32*nw+1)); якщо виштовхнутий при
- * зсуві старший біт=1, то value>=2^(32*nw)>m завжди (бо m<2^(32*nw)), і віднімання з переповненням
- * (bn_sub по 32*nw бітах) дає рівно потрібний залишок завдяки тому, що воно теж "позичає" той самий 2^(32*nw). */
+/* r (nw слів) = a (awords слів) mod m (nw слів, ненульовий): ділення стовпчиком по 32 біти (Кнут, т. 2, алгоритм D).
+ * Цифру частки оцінюємо за двома старшими словами m, зсунутого так, щоб його старший біт був 1: тоді оцінка завелика
+ * щонайбільше на 1, і цю одиницю виправляє додавання назад. */
 void bn_mod(uint32_t *r, const uint32_t *a, int awords, const uint32_t *m, int nw) {
-    for (int i = 0; i < nw; i++) r[i] = 0;
-    for (int bit = awords * 32 - 1; bit >= 0; bit--) {
-        uint32_t carry = bn_shl1(r, nw);
-        r[0] |= (a[bit / 32] >> (bit % 32)) & 1u;
-        if (carry || bn_cmp(r, m, nw) >= 0) bn_sub(r, r, m, nw);
+    uint32_t u[2 * BN_MAX_WORDS + 1], v[BN_MAX_WORDS];
+    int n = nw, s = 0;
+    while (n && !m[n - 1]) n--;
+    while (awords && !a[awords - 1]) awords--;
+    if (!n || awords < n) { for (int i = 0; i < nw; i++) r[i] = n && i < awords ? a[i] : 0; return; }
+    if (n == 1) {
+        uint64_t t = 0;
+        for (int i = awords - 1; i >= 0; i--) t = (t << 32 | a[i]) % m[0];
+        for (int i = 0; i < nw; i++) r[i] = 0;
+        r[0] = (uint32_t)t;
+        return;
     }
+    while (!(m[n - 1] << s >> 31)) s++;
+    for (int i = n - 1; i >= 0; i--) v[i] = m[i] << s | (s && i ? m[i - 1] >> (32 - s) : 0);
+    u[awords] = s ? a[awords - 1] >> (32 - s) : 0;
+    for (int i = awords - 1; i >= 0; i--) u[i] = a[i] << s | (s && i ? a[i - 1] >> (32 - s) : 0);
+    for (int j = awords - n; j >= 0; j--) {
+        uint64_t num = (uint64_t)u[j + n] << 32 | u[j + n - 1], q, rem, carry = 0, borrow = 0;
+        if (u[j + n] >= v[n - 1]) q = 0xFFFFFFFFu; else q = num / v[n - 1];
+        rem = num - q * v[n - 1];
+        while (!(rem >> 32) && q * v[n - 2] > (rem << 32 | u[j + n - 2])) { q--; rem += v[n - 1]; }
+        for (int i = 0; i < n; i++) {
+            uint64_t p = q * v[i] + carry, t = (uint64_t)u[i + j] - (uint32_t)p - borrow;
+            carry = p >> 32; u[i + j] = (uint32_t)t; borrow = t >> 63;
+        }
+        uint64_t t = (uint64_t)u[j + n] - carry - borrow;
+        u[j + n] = (uint32_t)t;
+        if (t >> 63) {                                 /* оцінка була на 1 завелика */
+            uint64_t c = 0;
+            for (int i = 0; i < n; i++) { c += (uint64_t)u[i + j] + v[i]; u[i + j] = (uint32_t)c; c >>= 32; }
+            u[j + n] += (uint32_t)c;
+        }
+    }
+    for (int i = 0; i < nw; i++) r[i] = i < n ? u[i] >> s | (s ? u[i + 1] << (32 - s) : 0) : 0;
 }
 void bn_mulmod(uint32_t *r, const uint32_t *a, const uint32_t *b, const uint32_t *m, int nw) {
     uint32_t t[2 * BN_MAX_WORDS];

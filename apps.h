@@ -1,6 +1,6 @@
 #ifndef APPS_H
 #define APPS_H
-/* Вікна "Калькулятор" і "Малювальник" (по одному на систему). Координати натискань - відносно вмісту вікна. */
+/* Вікна "Калькулятор" і "Freedom Draw" (по одному на систему). Координати натискань - відносно вмісту вікна. */
 #include <stdint.h>
 
 #define CALC_WIN_W 300                                    /* розмір вмісту нового вікна */
@@ -26,5 +26,5 @@ void draw_input(uint8_t b);
 void draw_action(int a);                                  /* DM_* */
 int  draw_on_sheet(int x, int y);                         /* 1 = над аркушем (вказівник - хрестик) */
 const char *draw_title(void);
-int  is_picture(const char *name);                        /* чи відкриє такий файл Малювальник */
+int  is_picture(const char *name);                        /* чи відкриє такий файл Freedom Draw */
 #endif

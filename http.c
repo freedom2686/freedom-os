@@ -4,12 +4,12 @@
 #include "tls.h"
 #include "inflate.h"
 #include "cookie.h"
-#include "rtc.h"
+#include "clock.h"
 #include "sched.h"
 #include "klib.h"
 #include "mem.h"
 
-#define MAX_BODY (4096u * 1024u)
+#define MAX_BODY (16u << 20)
 #define MAX_PLAIN (3u * MAX_BODY)        /* після розпакування gzip */
 
 /* ================= відповідь ================= */
@@ -141,8 +141,8 @@ static int complete(const uint8_t *b, uint32_t n, int *keep) {
 
 /* З'єднання, які сервер дозволив лишити відкритими: наступний файл із того ж сайту не чекатиме DNS, TCP і TLS.
  * Користується ними лише браузер (http_progress.keep) - тобто одна задача, тож без замків. */
-#define KEEP_N 2
-#define KEEP_TICKS 1000u
+#define KEEP_N 6
+#define KEEP_TICKS 3000u
 static struct { char host[128]; uint16_t port; int https, c, used; uint32_t at; } idle[KEEP_N];
 
 static void conn_close(int https, int c) { if (https) tls_close(c); else tcp_close(c); }
@@ -168,6 +168,13 @@ void http_idle_close(void) { for (int i = 0; i < KEEP_N; i++) if (idle[i].used) 
 
 #define COOKIES 8192u
 #define REQ (URL_MAX * 2 + 1024 + COOKIES)
+static void add_origin(char *req, const char *page) {       /* Origin: схема і сервер сторінки, без шляху */
+    ks_cat(req, "Origin: ", REQ);
+    uint32_t k = (uint32_t)strlen(req), sl = 0;
+    for (const char *q = page ? page : "null"; *q && !(*q == '/' && ++sl == 3) && k + 1 < REQ; q++) req[k++] = *q;
+    req[k] = 0;
+    ks_cat(req, "\r\n", REQ);
+}
 static int fetch(const struct url *u, const char *post, const char *page, int jar, struct http_resp *r, struct http_progress *p, uint32_t *total) {
     static const char hdrs[] = "User-Agent: Mozilla/5.0 (FreedomOS; x86_64) FreedomOS/1.6\r\n"
                                "Accept: text/html, application/xhtml+xml, text/css, application/javascript, image/webp, image/png, image/jpeg, image/gif, image/svg+xml, */*;q=0.5\r\n"
@@ -193,22 +200,19 @@ again:
     ks_cat(req, "\r\n", REQ);
     const char *body = post; uint32_t bn = 0;
     if (post) {
-        uint32_t k = (uint32_t)strlen(req), sl = 0;
+        uint32_t k = (uint32_t)strlen(req);
         ks_cat(req, "Content-Type: ", REQ); k += 14;
         while (*body && *body != '\n') { if (k + 1 < REQ && (uint8_t)*body >= 32) req[k++] = *body; body++; }
         req[k] = 0;
         if (*body) body++;
         bn = (uint32_t)strlen(body);
         ks_cat(req, "\r\nContent-Length: ", REQ); ks_catu(req, bn, REQ);
-        ks_cat(req, "\r\nOrigin: ", REQ);                    /* сайти перевіряють, звідки прийшла форма */
-        k = (uint32_t)strlen(req);
-        for (const char *q = page ? page : "null"; *q && !(*q == '/' && ++sl == 3) && k + 1 < REQ; q++) req[k++] = *q;
-        req[k] = 0;
         ks_cat(req, "\r\n", REQ);
-    }
+        add_origin(req, page);                               /* сайти перевіряють, звідки прийшла форма */
+    } else if (p->cors && page) add_origin(req, page);       /* без нього сервер не дасть дозволу CORS */
     if (jar) {
         uint32_t k = (uint32_t)strlen(req);
-        cookie_get(u, 0, rtc_now_unix(), req + k + 8, COOKIES - 16);
+        cookie_get(u, 0, clock_now_unix(), req + k + 8, COOKIES - 16);
         if (req[k + 8]) { memcpy(req + k, "Cookie: ", 8); ks_cat(req, "\r\n", REQ); } else req[k] = 0;
     }
     ks_cat(req, hdrs, REQ); ks_cat(req, p->keep ? "keep-alive\r\n\r\n" : "close\r\n\r\n", REQ);
@@ -245,7 +249,7 @@ static void take_cookies(const struct url *u, const struct http_resp *r) {      
     for (uint32_t i = 0; i < n;) {
         uint32_t e = line_end(r->buf, i, n), k = e;
         if (k > i && r->buf[k - 1] == '\r') k--;
-        if (k - i > 11 && ks_ieqn((const char *)r->buf + i, "set-cookie:", 11)) cookie_set(u, (const char *)r->buf + i + 11, k - i - 11, 0, rtc_now_unix());
+        if (k - i > 11 && ks_ieqn((const char *)r->buf + i, "set-cookie:", 11)) cookie_set(u, (const char *)r->buf + i + 11, k - i - 11, 0, clock_now_unix());
         i = e + 1;
     }
 }

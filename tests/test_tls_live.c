@@ -9,7 +9,7 @@
 #include "../tls.h"
 #include "../net.h"
 
-uint32_t rtc_now_unix(void) { return (uint32_t)time(0); }
+uint32_t clock_now_unix(void) { return (uint32_t)time(0); }
 
 static SOCKET socks[4];
 

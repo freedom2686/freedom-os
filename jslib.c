@@ -127,8 +127,26 @@ FN(math) {
 }
 
 /* ================= Object ================= */
+static jv o_keys(struct js *j, jv self, int argc, jv *argv, int magic);
+static struct jobj *to_arr(struct js *j, jv v);
 static struct jobj *want_obj(struct js *j, jv v) { if (v.t == V_OBJ) return v.v.o; throw_err(j, ERR_TYPE, "Object expected", 0); return 0; }
-enum { K_KEYS, K_NAMES, K_SYMS };
+FN(o_getdesc);
+struct jobj *own_keys(struct js *j, jv v, int which) {      /* Proxy: пастка ownKeys або ключі цілі */
+    if (!is_cls(v, C_PROXY)) { jv r = o_keys(j, UNDEF, 1, &v, which); return r.t == V_OBJ ? r.v.o : arr_new(j, 1); }
+    struct jobj *o = v.v.o, *r = arr_new(j, 8), *all;
+    jv t = px_trap(j, o, "ownKeys"), d = px_trap(j, o, "getOwnPropertyDescriptor");
+    if (j->thrown) return r;
+    if (t.t != V_OBJ && d.t != V_OBJ) return own_keys(j, o->u.b.fn, which);
+    if (t.t == V_OBJ) { jv l = call(j, t, o->u.b.self, 1, &o->u.b.fn); if (j->thrown) return r; all = to_arr(j, l); }
+    else all = own_keys(j, o->u.b.fn, which == K_SYMS ? K_SYMS : K_NAMES);
+    for (uint32_t i = 0; i < all->u.a.n && !j->thrown; i++) {
+        jv k = all->u.a.v[i];
+        if ((k.t == V_SYM) != (which == K_SYMS)) continue;
+        if (which == K_KEYS) { jv a[2] = { v, k }, ds = o_getdesc(j, UNDEF, 2, a, 0); if (ds.t != V_OBJ || !truthy(get_k(j, ds, atom(j, "enumerable")))) continue; }
+        arr_push(j, r, k);
+    }
+    return r;
+}
 FN(o_keys) {
     UNUSED;
     struct jobj *r = arr_new(j, 8), *o;
@@ -136,6 +154,7 @@ FN(o_keys) {
     if (is_nullish(v)) return throw_err(j, ERR_TYPE, "Cannot convert undefined or null to object", 0);
     if (v.t == V_STR) { for (uint32_t i = 0; i < v.v.s->chars; i++) arr_push(j, r, jstrv(num_str(j, i))); return jobjv(r); }
     if (v.t != V_OBJ) return jobjv(r);
+    if (is_cls(v, C_PROXY)) return jobjv(own_keys(j, v, magic));
     o = v.v.o;
     if (magic != K_SYMS && o->g.cls == C_ARR) for (uint32_t i = 0; i < o->u.a.n; i++) if (o->u.a.v[i].t != V_HOLE) arr_push(j, r, jstrv(num_str(j, i)));
     uint32_t start = r->u.a.n, nums = 0, x;
@@ -163,15 +182,33 @@ FN(o_defprop) {
     if (!o || !(d = want_obj(j, ARG(2)))) return UNDEF;
     struct jstr *k = to_key(j, ARG(1));
     jv dv = argv[2];
+    if (o->g.cls == C_PROXY) {
+        jv t = px_trap(j, o, "defineProperty"), a[3] = { o->u.b.fn, k->interned ? jstrv(k) : (jv){ V_SYM, { .s = k } }, dv };
+        if (j->thrown) return UNDEF;
+        if (t.t != V_OBJ) o_defprop(j, UNDEF, 3, a, 0); else if (!truthy(call(j, t, o->u.b.self, 3, a)) && !j->thrown) throw_err(j, ERR_TYPE, "'defineProperty' on proxy: trap returned falsish", 0);
+        return argv[0];
+    }
     struct prop *old = prop_find(o, k);
     int fl = old ? old->fl & P_ALL : 0; uint32_t ix;
     static const char *const nm[3] = { "enumerable", "writable", "configurable" };
     if (j->thrown) return UNDEF;
     if (!old && (o->g.fl & (O_NOEXT | O_FROZEN))) return throw_err(j, ERR_TYPE, "Cannot define property, object is not extensible", 0);
-    if (old && !(old->fl & P_CONF) && !(old->fl & P_WRITE)) return throw_err(j, ERR_TYPE, "Cannot redefine property '%s'", k->s);
     for (int i = 0; i < 3; i++) { struct jstr *a = atom(j, nm[i]); if (has_prop(j, d, jstrv(a), 0)) { if (truthy(get_k(j, dv, a))) fl |= 1 << i; else fl &= ~(1 << i); } }
     int g = has_prop(j, d, jstrv(j->k_get), 0), s = has_prop(j, d, jstrv(j->k_set), 0);
     jv hole = { V_HOLE, { .u = 0 } };
+    if (j->thrown) return UNDEF;
+    old = prop_find(o, k);
+    if (old && (!(old->fl & P_CONF) || (o->g.fl & O_FROZEN))) {      /* непереналаштовувану можна "визначити" лише так само або зробити незаписуваною */
+        int was = old->fl, acc = was & P_ACC, bad = ((fl & P_CONF) && !(was & P_CONF)) || ((fl ^ was) & P_ENUM);
+        if (o->g.fl & O_FROZEN) was &= ~P_WRITE;
+        if (acc) {
+            struct jobj *a = old->v.v.o;
+            bad |= has_prop(j, d, jstrv(j->k_value), 0) || (g && !strict_eq(j, get_k(j, dv, j->k_get), a->u.a.v[0])) || (s && !strict_eq(j, get_k(j, dv, j->k_set), a->u.a.v[1]));
+        } else bad |= g || s || (!(was & P_WRITE) && ((fl & P_WRITE && !(o->g.fl & O_FROZEN)) || (has_prop(j, d, jstrv(j->k_value), 0) && !same_zero(j, get_k(j, dv, j->k_value), old->v))));
+        if (j->thrown) return UNDEF;
+        if (bad) return throw_err(j, ERR_TYPE, "Cannot redefine property '%s'", k->s);
+        if (o->g.fl & O_FROZEN) return argv[0];
+    }
     if (g || s) { jv gv = g ? get_k(j, dv, j->k_get) : hole, sv = s ? get_k(j, dv, j->k_set) : hole; if (!j->thrown) acc_def(j, o, k, gv, sv, fl & ~P_WRITE); return argv[0]; }
     int hv = has_prop(j, d, jstrv(j->k_value), 0);
     jv v = hv ? get_k(j, dv, j->k_value) : UNDEF;
@@ -186,6 +223,12 @@ FN(o_getdesc) {
     UNUSED;
     if (is_nullish(ARG(0))) return throw_err(j, ERR_TYPE, "Cannot convert undefined or null to object", 0);
     if (argv[0].t != V_OBJ) return UNDEF;
+    if (is_cls(argv[0], C_PROXY)) {
+        struct jobj *q = argv[0].v.o; jv t = px_trap(j, q, "getOwnPropertyDescriptor"), a[2] = { q->u.b.fn, ARG(1) };
+        if (j->thrown) return UNDEF;
+        if (a[1].t != V_SYM) a[1] = jstrv(to_key(j, a[1]));
+        return t.t == V_OBJ ? call(j, t, q->u.b.self, 2, a) : o_getdesc(j, UNDEF, 2, a, 0);
+    }
     struct jobj *o = argv[0].v.o, *r; struct jstr *k = to_key(j, ARG(1)); struct prop *p = prop_find(o, k); uint32_t i; int fl = P_ALL; jv v = UNDEF;
     if (j->thrown) return UNDEF;
     if (!p) { if (o->g.cls != C_ARR || !((arr_index(k, &i) && i < o->u.a.n && o->u.a.v[i].t != V_HOLE) || k == j->k_length)) return UNDEF; v = get_k(j, argv[0], k); if (k == j->k_length) fl = P_WRITE; }
@@ -199,7 +242,7 @@ FN(o_getdesc) {
 FN(o_getproto) {
     UNUSED;
     jv v = ARG(0);
-    struct jobj *p = v.t == V_OBJ ? v.v.o->proto : v.t == V_STR ? j->str_p : v.t == V_NUM ? j->num_p : v.t == V_BOOL ? j->bool_p : 0;
+    struct jobj *p = v.t == V_OBJ ? proto_get(j, v.v.o) : v.t == V_STR ? j->str_p : v.t == V_NUM ? j->num_p : v.t == V_BOOL ? j->bool_p : 0;
     if (is_nullish(v)) return throw_err(j, ERR_TYPE, "Cannot convert undefined or null to object", 0);
     return p ? jobjv(p) : JNULL;
 }
@@ -207,6 +250,7 @@ FN(o_setproto) {
     UNUSED;
     jv p = ARG(1);
     if (argc < 2 || argv[0].t != V_OBJ) return ARG(0);
+    if (is_cls(argv[0], C_PROXY)) { jv a[2] = { argv[0].v.o->u.b.fn, p }; o_setproto(j, UNDEF, 2, a, 0); return argv[0]; }
     for (struct jobj *q = p.t == V_OBJ ? p.v.o : 0; q; q = q->proto) if (q == argv[0].v.o) return throw_err(j, ERR_TYPE, "Cyclic prototype value", 0);
     if (p.t == V_OBJ || p.t == V_NULL) argv[0].v.o->proto = p.t == V_OBJ ? p.v.o : 0;
     return argv[0];
@@ -215,6 +259,7 @@ FN(o_freeze) {                                              /* 0 freeze, 1 preve
     UNUSED;
     jv v = ARG(0);
     if (v.t != V_OBJ) return magic == 2 ? jbool(1) : magic == 3 ? jbool(0) : v;
+    if (is_cls(v, C_PROXY)) { jv r = o_freeze(j, UNDEF, 1, &v.v.o->u.b.fn, magic); return magic < 2 ? v : r; }
     if (magic < 2) { v.v.o->g.fl |= magic ? O_NOEXT : O_FROZEN | O_NOEXT; return v; }
     return jbool(magic == 2 ? v.v.o->g.fl & O_FROZEN : !(v.v.o->g.fl & (O_NOEXT | O_FROZEN)));
 }
@@ -225,12 +270,47 @@ FN(o_hasown) {
     if (is_nullish(o)) return throw_err(j, ERR_TYPE, "Cannot convert undefined or null to object", 0);
     return jbool(o.t == V_OBJ && has_prop(j, o.v.o, k, 1));
 }
-FN(o_isenum) { UNUSED; if (self.t != V_OBJ) return jbool(0); struct jstr *k = to_key(j, ARG(0)); struct prop *p = prop_find(self.v.o, k); uint32_t i; return jbool(p ? p->fl & P_ENUM : self.v.o->g.cls == C_ARR && arr_index(k, &i) && i < self.v.o->u.a.n); }
-FN(o_isproto) { UNUSED; if (self.t == V_OBJ && ARG(0).t == V_OBJ) for (struct jobj *p = argv[0].v.o->proto; p; p = p->proto) if (p == self.v.o) return jbool(1); return jbool(0); }
+FN(o_isenum) { UNUSED; if (self.t != V_OBJ) return jbool(0); if (is_cls(self, C_PROXY)) { jv a[2] = { self, ARG(0) }, d = o_getdesc(j, UNDEF, 2, a, 0); return jbool(d.t == V_OBJ && truthy(get_k(j, d, atom(j, "enumerable")))); } struct jstr *k = to_key(j, ARG(0)); struct prop *p = prop_find(self.v.o, k); uint32_t i; return jbool(p ? p->fl & P_ENUM : self.v.o->g.cls == C_ARR && arr_index(k, &i) && i < self.v.o->u.a.n); }
+/* 0 new Proxy(ціль, обробник), 1 відкликати, 2 Reflect.get, 3 Reflect.set, 4 Reflect.deleteProperty */
+FN(px_new) {
+    UNUSED;
+    jv o = ARG(0), r = argc > (magic == 3 ? 3 : 2) ? argv[magic == 3 ? 3 : 2] : o;
+    if (o.t != V_OBJ) return throw_err(j, ERR_TYPE, magic ? "Reflect method called on non-object" : "Cannot create proxy with a non-object as target or handler", 0);
+    if (magic == 1) { o.v.o->u.b.self = JNULL; return UNDEF; }
+    if (!magic) {
+        if (ARG(1).t != V_OBJ) return throw_err(j, ERR_TYPE, "Cannot create proxy with a non-object as target or handler", 0);
+        struct jobj *p = obj_new(j, C_PROXY, 0);
+        p->u.b.fn = o; p->u.b.self = argv[1]; p->u.b.args = 0;
+        return jobjv(p);
+    }
+    struct jstr *k = to_key(j, ARG(1));
+    if (j->thrown) return UNDEF;
+    if (magic == 2) return get_on(j, o.v.o, k, r);
+    if (magic == 4) return jbool(del_key(j, o.v.o, k));
+    if (r.t == V_OBJ && r.v.o != o.v.o && !is_cls(o, C_PROXY)) {      /* сетер має побачити this = отримувач (реактивність Vue) */
+        for (struct jobj *q = o.v.o; q && q->g.cls != C_PROXY; q = q->proto) {
+            struct prop *p = prop_find(q, k);
+            if (!p) continue;
+            if (p->fl & P_ACC) { jv s = p->v.v.o->u.a.v[1]; if (s.t != V_OBJ) return jbool(0); call(j, s, r, 1, &argv[2]); return jbool(1); }
+            break;
+        }
+        if (!is_cls(r, C_PROXY)) {                           /* власна властивість отримувача, без повторного обходу прототипів */
+            struct prop *p = prop_find(r.v.o, k); uint32_t i;
+            if (r.v.o->g.cls == C_ARR && (k == j->k_length || arr_index(k, &i))) o = r;
+            else if (p ? !(p->fl & P_WRITE) || (p->fl & P_ACC) || (r.v.o->g.fl & O_FROZEN) : r.v.o->g.fl & (O_NOEXT | O_FROZEN)) return jbool(0);
+            else { prop_def(j, r.v.o, k, ARG(2), p ? p->fl : P_ALL); return jbool(1); }
+        }
+    }
+    set_k(j, o, k, ARG(2));
+    if (j->thrown && !j->fatal && is_cls(j->exc, C_ERROR) && j->exc.v.o->proto == j->errs[ERR_TYPE] && !is_cls(o, C_PROXY)) { j->thrown = 0; j->exc = UNDEF; return jbool(0); }      /* лише для читання */
+    return jbool(1);
+}
+FN(o_isproto) { UNUSED; if (self.t == V_OBJ && ARG(0).t == V_OBJ) for (struct jobj *p = proto_get(j, argv[0].v.o); p && !j->thrown; p = proto_get(j, p)) if (p == self.v.o) return jbool(1); return jbool(0); }
 FN(o_tostr) {
     UNUSED;
-    static const char *const nm[] = { "Object", "Array", "Function", "Function", "Function", "Error", "RegExp", "Map", "Object", "Object", "Generator" };
+    static const char *const nm[] = { "Object", "Array", "Function", "Function", "Function", "Error", "RegExp", "Map", "Object", "Object", "Generator", "Object" };
     const char *c = self.t == V_OBJ ? nm[self.v.o->g.cls] : self.t == V_UNDEF ? "Undefined" : self.t == V_NULL ? "Null" : self.t == V_NUM ? "Number" : self.t == V_STR ? "String" : self.t == V_BOOL ? "Boolean" : "Symbol";
+    if (is_cls(self, C_PROXY)) c = is_arr(self) ? "Array" : callable(self) ? "Function" : "Object";
     if (is_cls(self, C_BOX)) c = self.v.o->u.box.t == V_NUM ? "Number" : self.v.o->u.box.t == V_STR ? "String" : "Boolean";
     if (is_cls(self, C_MAP) && (self.v.o->g.fl & O_SET)) c = "Set";
     if (self.t == V_OBJ) { jv t = get_v(j, self, get_k(j, get_k(j, jobjv(j->global), atom(j, "Symbol")), atom(j, "toStringTag"))); if (j->thrown) return UNDEF; if (t.t == V_STR) { ks_cpy(j->tmp, str_c(j, t.v.s), 100); c = j->tmp; } }
@@ -303,7 +383,7 @@ static jv back(struct js *j, jv self, struct jobj *a) {
     if (self.t != V_OBJ || self.v.o == a) return jobjv(a);
     double old = to_int(j, get_k(j, self, j->k_length));
     for (uint32_t i = 0; i < a->u.a.n && !j->thrown; i++) set_v(j, self, jnum(i), a->u.a.v[i]);
-    for (uint32_t i = a->u.a.n; i < old && i < 10000000 && !j->thrown; i++) prop_del(j, self.v.o, to_str(j, jnum(i)));
+    for (uint32_t i = a->u.a.n; i < old && i < 10000000 && !j->thrown; i++) del_key(j, self.v.o, intern(j, to_str(j, jnum(i))));
     if (!j->thrown) set_k(j, self, j->k_length, jnum(a->u.a.n));
     return self;
 }
@@ -350,12 +430,12 @@ FN(a_splice) {
 FN(a_concat) {
     UNUSED;
     struct jobj *r = arr_new(j, 8);
-    for (int i = -1; i < argc; i++) { jv v = i < 0 ? self : argv[i]; if (is_cls(v, C_ARR)) for (uint32_t k = 0; k < v.v.o->u.a.n; k++) arr_push(j, r, v.v.o->u.a.v[k]); else arr_push(j, r, v); }
+    for (int i = -1; i < argc; i++) { jv v = i < 0 ? self : argv[i]; if (is_cls(v, C_ARR)) for (uint32_t k = 0; k < v.v.o->u.a.n; k++) arr_push(j, r, v.v.o->u.a.v[k]); else if (is_arr(v)) { struct jobj *a = to_arr(j, v); for (uint32_t k = 0; k < a->u.a.n; k++) arr_push(j, r, a->u.a.v[k]); } else arr_push(j, r, v); }
     return jobjv(r);
 }
 FN(a_join) {
     UNUSED;
-    if (magic && !is_cls(self, C_ARR)) return o_tostr(j, self, 0, 0, 0);      /* Array.prototype.toString не для масиву */
+    if (magic && !is_arr(self)) return o_tostr(j, self, 0, 0, 0);      /* Array.prototype.toString не для масиву */
     struct jobj *a = to_arr(j, self);
     if (j->thrown) return UNDEF;
     struct jstr *sep = magic || ARG(0).t == V_UNDEF ? j->ch[','] : to_str(j, argv[0]);
@@ -451,7 +531,7 @@ FN(a_ctor) {
     for (int i = 0; i < argc; i++) arr_push(j, a, argv[i]);
     return jobjv(a);
 }
-FN(a_isarr) { UNUSED; (void)j; return jbool(is_cls(ARG(0), C_ARR)); }
+FN(a_isarr) { UNUSED; (void)j; return jbool(is_arr(ARG(0))); }
 
 /* ================= String ================= */
 static struct jstr *this_str(struct js *j, jv self) {
@@ -542,10 +622,11 @@ FN(s_repeat) {
     return jstrv(r);
 }
 FN(s_from) { UNUSED; struct jb b = { j, 0, 0, 0 }; for (int i = 0; i < argc; i++) { char u[4]; uint32_t c = (uint32_t)to_i32(j, argv[i]); if (!magic) c &= 0xFFFF; if (c >= 0xD800 && c < 0xDC00 && i + 1 < argc) { uint32_t l = (uint32_t)to_i32(j, argv[i + 1]) & 0xFFFF; if (l >= 0xDC00 && l < 0xE000) { c = 0x10000 + ((c - 0xD800) << 10) + (l - 0xDC00); i++; } } if (c > 0x10FFFF) return throw_err(j, ERR_RANGE, "Invalid code point", 0); jb_add(&b, u, js_utf8(u, c)); } return jb_end(&b); }
+FN(sym_tostr);
 FN(s_ctor) {
     UNUSED;
     struct jstr *s = argc ? (argv[0].t == V_SYM ? argv[0].v.s : to_str(j, argv[0])) : j->k_empty;
-    if (self.t != V_TDZ) return argc && argv[0].t == V_SYM ? jstrv(str_new(j, s->s, s->len)) : jstrv(s);
+    if (self.t != V_TDZ) return argc && argv[0].t == V_SYM ? sym_tostr(j, argv[0], 0, 0, 0) : jstrv(s);
     struct jobj *o = obj_new(j, C_BOX, j->str_p); o->u.box = jstrv(s);
     prop_def(j, o, j->k_length, jnum(s->chars), 0);
     return jobjv(o);
@@ -642,7 +723,7 @@ FN(num_is) {                                                /* 0 isNaN, 1 isFini
 
 /* ================= Symbol, Error, Map/Set, генератор ================= */
 FN(sym_new) { UNUSED; if (self.t == V_TDZ) return throw_err(j, ERR_TYPE, "Symbol is not a constructor", 0); struct jstr *d = ARG(0).t == V_UNDEF ? j->k_empty : to_str(j, argv[0]), *s; str_c(j, d); s = str_new(j, d->s, d->len); return (jv){ V_SYM, { .s = s } }; }
-FN(sym_tostr) { UNUSED; if (self.t != V_SYM) return throw_err(j, ERR_TYPE, "Not a symbol", 0); struct jstr *d = str_new(j, self.v.s->s, self.v.s->len); return magic ? jstrv(d) : jstrv(str_cat(j, str_cat(j, str_z(j, "Symbol("), d), str_z(j, ")"))); }
+FN(sym_tostr) { UNUSED; if (is_cls(self, C_BOX)) self = self.v.o->u.box; if (self.t != V_SYM) return throw_err(j, ERR_TYPE, "Not a symbol", 0); struct jstr *d = str_new(j, self.v.s->s, self.v.s->len); return magic ? jstrv(d) : jstrv(str_cat(j, str_cat(j, str_z(j, "Symbol("), d), str_z(j, ")"))); }
 FN(e_ctor) {
     UNUSED;
     struct jobj *e = err_new(j, magic, ARG(0).t == V_UNDEF ? j->k_empty : to_str(j, argv[0]));
@@ -868,6 +949,7 @@ static int jwrite(struct jw *w, jv holder, jv key, jv v) {   /* 0 = значен
     if (callable(v)) return 0;
     if (++w->depth > 200 || (uintptr_t)__builtin_frame_address(0) < j->stack_lim) { throw_err(j, ERR_TYPE, "Converting circular structure to JSON", 0); return 0; }
     struct jobj *o = v.v.o; int any = 0;
+    if (o->g.cls == C_PROXY && is_arr(v)) o = to_arr(j, v);
     if (o->g.cls == C_ARR) {
         jb_z(&w->b, "[");
         for (uint32_t i = 0; i < o->u.a.n && !j->thrown; i++) { if (i) jb_z(&w->b, ","); json_nl(w); if (!jwrite(w, v, jnum(i), el(o, i))) jb_z(&w->b, "null"); any = 1; }
@@ -935,6 +1017,35 @@ FN(uri_dec) {
 }
 FN(now_ms) { UNUSED; return magic ? jnum(j->h.ms(j->h.u)) : jnum((double)j->h.unix_now(j->h.u) * 1000 + j->h.ms(j->h.u) % 1000); }
 FN(log_) { UNUSED; struct jstr *s = to_str(j, ARG(1)); j->h.log(j->h.u, to_i32(j, ARG(0)), str_c(j, s)); return UNDEF; }
+/* Двійкові масиви. 0 bytes(числа, вид) -> байти від молодшого; 1 nums(байти, зсув, скільки (-1 - усі), вид). Вид - номер у KINDS (jslib.js) */
+FN(ta_conv) {
+    UNUSED;
+    static const uint8_t sz[9] = { 1, 1, 1, 2, 2, 4, 4, 4, 8 };
+    if (!is_cls(ARG(0), C_ARR)) return jobjv(arr_new(j, 1));
+    struct jobj *a = argv[0].v.o; int k = to_i32(j, ARG(magic ? 3 : 1)); uint32_t s = k >= 0 && k < 9 ? sz[k] : 1;
+    union { uint8_t b[8]; uint16_t h; uint32_t w; float f; double d; } u;
+    if (!magic) {
+        struct jobj *r = arr_new(j, a->u.a.n * s + 1);
+        for (uint32_t i = 0; i < a->u.a.n && !j->thrown; i++) {
+            double x = to_num(j, el(a, i));
+            u.d = 0;
+            if (k == 8) u.d = x; else if (k == 7) u.f = (float)x;
+            else if (k == 2) u.b[0] = (uint8_t)(!(x > 0) ? 0 : x >= 255 ? 255 : (int)(x + 0.5));
+            else u.w = (uint32_t)to_i32(j, jnum(x));
+            for (uint32_t q = 0; q < s; q++) arr_push(j, r, jnum(u.b[q]));
+        }
+        return jobjv(r);
+    }
+    double off = to_num(j, ARG(1)), cnt = to_num(j, ARG(2)), most = off >= 0 && off <= a->u.a.n ? (double)((a->u.a.n - (uint32_t)off) / s) : 0;
+    uint32_t n = (uint32_t)(cnt < 0 || !(cnt <= most) ? most : cnt), at = most > 0 ? (uint32_t)off : 0;
+    struct jobj *r = arr_new(j, n + 1);
+    for (uint32_t i = 0; i < n; i++) {
+        u.d = 0;
+        for (uint32_t q = 0; q < s; q++) { jv v = a->u.a.v[at + i * s + q]; u.b[q] = v.t == V_NUM ? (uint8_t)(int)v.v.n : 0; }
+        arr_push(j, r, jnum(k == 8 ? u.d : k == 7 ? (double)u.f : k == 0 ? (double)(int8_t)u.b[0] : k == 3 ? (double)(int16_t)u.h : k == 5 ? (double)(int32_t)u.w : k == 4 ? (double)u.h : k == 6 ? (double)u.w : (double)u.b[0]));
+    }
+    return jobjv(r);
+}
 FN(is_type) { UNUSED; (void)j; return jbool(is_cls(ARG(0), magic)); }
 
 /* ================= збирання середовища ================= */
@@ -990,7 +1101,7 @@ void lib_init(struct js *j) {
     def_fn(j, j->sym_p, "toString", sym_tostr, 0, 0); def_fn(j, j->sym_p, "valueOf", ret_self, 0, 0);
     acc_def(j, j->sym_p, atom(j, "description"), jobjv(new_native(j, "description", sym_tostr, 1, 0)), UNDEF, P_CONF);
     static const char *const sn[] = { "iterator", "asyncIterator", "toPrimitive", "toStringTag", "hasInstance", "species", "unscopables", "isConcatSpreadable" };
-    for (uint32_t i = 0; i < sizeof sn / sizeof sn[0]; i++) { struct jstr *s = str_new(j, sn[i], strlen(sn[i])); if (!i) j->k_iter = s; if (i == 2) j->k_toprim = s; if (i == 4) j->k_hasinst = s; prop_def(j, sy, atom(j, sn[i]), (jv){ V_SYM, { .s = s } }, 0); }
+    for (uint32_t i = 0; i < sizeof sn / sizeof sn[0]; i++) { char d[40]; ks_cpy(d, "Symbol.", sizeof d); ks_cat(d, sn[i], sizeof d); struct jstr *s = str_new(j, d, strlen(d)); if (!i) j->k_iter = s; if (i == 2) j->k_toprim = s; if (i == 4) j->k_hasinst = s; prop_def(j, sy, atom(j, sn[i]), (jv){ V_SYM, { .s = s } }, 0); }
     static const char *const en[] = { "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError" };
     struct jobj *ec = 0;
     for (int i = 0; i < 6; i++) {
@@ -1029,7 +1140,7 @@ void lib_init(struct js *j) {
     prop_def(j, j->global, atom(j, "undefined"), UNDEF, 0); prop_def(j, j->global, atom(j, "NaN"), jnum(__builtin_nan("")), 0); prop_def(j, j->global, atom(j, "Infinity"), jnum(__builtin_inf()), 0);
     prop_def(j, j->global, atom(j, "globalThis"), jobjv(j->global), P_WRITE | P_CONF);
 
-    static const struct def pr[] = { { "now", now_ms, 0, 0 }, { "ms", now_ms, 1, 0 }, { "log", log_, 0, 2 }, { "entry", map_op, 7, 2 }, { "construct", f_apply, 1, 3 }, { "isRegex", is_type, C_REGEX, 1 }, { "isMap", is_type, C_MAP, 1 }, { "isError", is_type, C_ERROR, 1 }, { "isNode", is_type, C_NODE, 1 } };
+    static const struct def pr[] = { { "now", now_ms, 0, 0 }, { "ms", now_ms, 1, 0 }, { "log", log_, 0, 2 }, { "entry", map_op, 7, 2 }, { "construct", f_apply, 1, 3 }, { "isRegex", is_type, C_REGEX, 1 }, { "isMap", is_type, C_MAP, 1 }, { "isError", is_type, C_ERROR, 1 }, { "isNode", is_type, C_NODE, 1 }, { "proxy", px_new, 0, 2 }, { "revoke", px_new, 1, 1 }, { "rget", px_new, 2, 3 }, { "rset", px_new, 3, 4 }, { "rdel", px_new, 4, 2 }, { "bytes", ta_conv, 0, 2 }, { "nums", ta_conv, 1, 4 } };
     DEFS(j->priv, pr);
     prop_def(j, j->priv, atom(j, "IterProto"), jobjv(j->iter_p), P_ALL);
     dom_init_js(j);

@@ -18,7 +18,7 @@ struct http_resp {
     int truncated;                       /* сторінка завелика або з'єднання обірвалось */
     uint8_t *buf;
 };
-struct http_progress { volatile int abort; volatile int stage; volatile uint32_t bytes; int keep, jar; };    /* stage: 1 DNS, 2 з'єднання, 3 дані; jar: користуватись cookies */
+struct http_progress { volatile int abort; volatile int stage; volatile uint32_t bytes; int keep, jar, cors; };    /* stage: 1 DNS, 2 з'єднання, 3 дані; jar: користуватись cookies; cors: запит від fetch() - назвати чужому сайту нашу сторінку (Origin) */
 int  http_get(const char *url, struct http_resp *r, struct http_progress *p);   /* після успіху - http_free */
 /* post - тип вмісту, '\n', тіло (0 - звичайний GET). page - адреса сторінки, якій це потрібно (0 - адресу обрала людина):
  * чужим сайтам cookies не надсилаємо і від них не беремо */

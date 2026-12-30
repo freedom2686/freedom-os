@@ -95,8 +95,8 @@ static jv dom_op(struct js *j, jv self, int argc, jv *argv, int op) {
     case D_CREATE: {
         struct jstr *s = to_str(j, ARG(0)); if (j->thrown) return UNDEF;
         const char *t = str_c(j, s);
-        if (!((t[0] | 32) >= 'a' && (t[0] | 32) <= 'z') || s->len > 60) return throw_err(j, ERR_ERROR, "The tag name provided is not a valid name", 0);
-        char b[64]; for (uint32_t i = 0; i <= s->len; i++) { b[i] = ks_lower(t[i]); if (b[i] == ' ' || b[i] == '>' || b[i] == '<') return throw_err(j, ERR_ERROR, "The tag name provided is not a valid name", 0); }
+        if (!(((t[0] | 32) >= 'a' && (t[0] | 32) <= 'z') || t[0] == '_' || t[0] == ':') || s->len > 60) return throw_err(j, ERR_ERROR, "The tag name provided ('%s') is not a valid name", t);
+        char b[64]; for (uint32_t i = 0; i <= s->len; i++) { b[i] = ks_lower(t[i]); if (b[i] == ' ' || b[i] == '>' || b[i] == '<') return throw_err(j, ERR_ERROR, "The tag name provided ('%s') is not a valid name", t); }
         struct jobj *o = shell(j);
         return bind(j, o, dom_elem(d, b));
     }

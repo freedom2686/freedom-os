@@ -11,7 +11,7 @@ LDFLAGS = -m elf_x86_64 -z noexecstack -z max-page-size=0x1000
 OBJS  = boot.o isr.o kernel.o pmm.o heap.o paging.o sched.o fs.o progs.o ata.o persist.o font.o gfx.o gui.o \
         klib.o pci.o e1000.o rtl8139.o crypto.o wifi.o wifi_sim.o net.o http.o html.o browser.o netui.o \
         bignum.o p256.o x25519.o rsa.o asn1.o x509.o roots.o rtc.o tls.o url.o cookie.o inflate.o img.o webp.o \
-        raster.o text.o fonts.o svg.o paint.o ui.o apps.o calc.o png.o \
+        raster.o text.o fonts.o svg.o paint.o ui.o apps.o calc.o png.o clock.o clockui.o \
         pool.o dom.o css.o layout.o page.o js.o jsparse.o jslib.o jsregex.o jsdom.o jsprelude.o
 HDRS  = $(wildcard *.h)
 UBINS = user/hello.bin user/count.bin user/spin.bin user/evil.bin user/priv.bin user/cat.bin user/ls.bin user/notes.bin user/badptr.bin
@@ -59,16 +59,19 @@ freedom.iso: freedom-gfx.bin iso/grub.cfg
 
 # Мережа QEMU: віртуальна карта (NIC=e1000, e1000e або rtl8139) за NAT, адресу дає вбудований DHCP
 NIC    = e1000
-QEMU   = qemu-system-x86_64 -nic user,model=$(NIC)
+# Пам'ять і диск віртуального комп'ютера в мегабайтах: make run MEM=4096 DISK=2048
+MEM    = 2048
+DISK   = 1024
+QEMU   = qemu-system-x86_64 -accel kvm -accel tcg -m $(MEM) -nic user,model=$(NIC)
 
-run-iso: freedom.iso disk.img
+run-iso: freedom.iso disk
 	$(QEMU) -cdrom freedom.iso -drive file=disk.img,format=raw,if=ide
 
-# Віртуальний диск для QEMU (створюється один раз; видаліть disk.img, щоб почати з нуля)
-disk.img:
-	dd if=/dev/zero of=disk.img bs=1M count=16 status=none
+# Віртуальний диск для QEMU: створюється один раз, менший за DISK - збільшується, вміст лишається (видаліть disk.img, щоб почати з нуля)
+disk:
+	truncate -s '>$(DISK)M' disk.img
 
-run: freedom.bin disk.img
+run: freedom.bin disk
 	$(QEMU) -kernel freedom.bin -drive file=disk.img,format=raw,if=ide
 
 # Збирач сміття переглядає стек C, тому локальні змінні мають лежати на справжньому стеку, а не на підставному стеку ASan
@@ -96,9 +99,10 @@ test:
 	gcc -O1 -g -Wall $(JSAN) tests/test_paint.c paint.c text.c fonts.s $(PAGE) -o tests/test_paint && ./tests/test_paint
 	gcc -O1 -g -Wall $(JSAN) tests/test_js.c $(JSRC) dom.c css.c html.c pool.c -o tests/test_js && ./tests/test_js
 	gcc -O1 -g -Wall $(JSAN) tests/test_page.c tests/text_stub.c $(PAGE) -o tests/test_page && ./tests/test_page
+	gcc -O1 -g -Wall -fsanitize=address,undefined -DRTC_FAKE_PORTS tests/test_clock.c clock.c rtc.c fs.c heap.c -o tests/test_clock && ./tests/test_clock
 	gcc -O1 -g -Wall -fsanitize=address,undefined tests/test_calc.c calc.c -o tests/test_calc && ./tests/test_calc
-	gcc -O1 -g -Wall -fsanitize=address,undefined tests/test_gui.c gfx.c font.c fs.c heap.c ui.c apps.c calc.c png.c paint.c text.c raster.c fonts.s img.c webp.c inflate.c -o tests/test_gui && ./tests/test_gui
+	gcc -O1 -g -Wall -fsanitize=address,undefined -DGFX_FAKE_PORTS -no-pie tests/test_gui.c gfx.c font.c fs.c heap.c ui.c apps.c calc.c clock.c clockui.c png.c paint.c text.c raster.c fonts.s img.c webp.c inflate.c -o tests/test_gui && ./tests/test_gui
 
 clean:
 	rm -rf iso/root freedom.iso
-	rm -f *.o *.elf freedom.bin freedom-gfx.bin tests/test_mem tests/test_fs tests/test_persist tests/test_crypto tests/test_web tests/test_net tests/test_bignum tests/test_p256 tests/test_rsa tests/test_x25519 tests/test_asn1 tests/test_x509 tests/test_p384 tests/test_roots tests/test_gui tests/test_img tests/test_text tests/test_paint tests/test_calc tests/test_js tests/test_page user/*.o user/*.elf user/*.bin
+	rm -f *.o *.elf freedom.bin freedom-gfx.bin tests/test_mem tests/test_fs tests/test_persist tests/test_crypto tests/test_web tests/test_net tests/test_bignum tests/test_p256 tests/test_rsa tests/test_x25519 tests/test_asn1 tests/test_x509 tests/test_p384 tests/test_roots tests/test_gui tests/test_img tests/test_text tests/test_paint tests/test_calc tests/test_js tests/test_page tests/test_clock user/*.o user/*.elf user/*.bin

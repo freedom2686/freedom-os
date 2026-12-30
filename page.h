@@ -22,6 +22,8 @@ struct web;
 struct web *web_open(const struct web_host *h, const struct http_resp *r, int vw, int vh, int js, uintptr_t stack);
 void web_close(struct web *w);
 int  web_step(struct web *w);                             /* одна дія завантаження; 0 = більше нічого робити */
+int  web_styled(const struct web *w);                     /* 0 = стилі ще вантажаться: сторінка виглядала б голою */
+int  web_cors(const struct web *w);                       /* під час host.get: 1 = це fetch() до чужого сайту, потрібен Origin */
 int  web_timers(struct web *w);                           /* таймери скриптів: мс до наступного або -1 */
 struct view *web_render(struct web *w);                   /* новий кадр (одне посилання - викликачу) або 0, якщо нічого не змінилось */
 void web_resize(struct web *w, int vw, int vh);

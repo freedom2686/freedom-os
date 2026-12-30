@@ -60,6 +60,26 @@ int main(void) {
     for (int k = 0; k < N; k++) kfree(p[k]);
     heap_get_stats(&s1);
     CHECK(s1.blocks == 1 && s1.free_bytes == s0.free_bytes && s1.used_bytes == 0);
+    free(buf); free(bm);
     printf("heap ok (stress 20000 ops)\n");
+
+    /* друга ділянка: роздається після першої, блоки між ділянками не зливаються */
+    uint8_t *two = aligned_alloc(16, 2 * hs);
+    heap_init(two, hs / 2);
+    CHECK(heap_add(two + hs / 2, hs) == 0);                    /* навіть суміжна за адресою - тут злиття безпечне */
+    void *q = kmalloc(hs / 4), *w = kmalloc(hs * 3 / 4);
+    CHECK(q && w && (uint8_t *)q < two + hs / 2 && (uint8_t *)w >= two + hs / 2);
+    kfree(q); kfree(w);
+    heap_init(two, hs / 2); CHECK(heap_add(two + hs, hs / 2) == 0);      /* а тут між ними дірка */
+    heap_get_stats(&s0); CHECK(s0.blocks == 2);
+    void *m[64]; int n = 0;
+    while (n < 64 && (m[n] = kmalloc(60000))) memset(m[n++], 7, 60000);
+    CHECK(n > 14);
+    for (int i = 0; i < n; i += 2) kfree(m[i]);
+    for (int i = 1; i < n; i += 2) kfree(m[i]);
+    heap_get_stats(&s1); CHECK(s1.blocks == 2 && s1.free_bytes == s0.free_bytes && kmalloc(hs * 3 / 4) == 0);
+    kfree(two + hs / 2 + 64);                                  /* вказівник у дірку - чужий */
+    free(two);
+    printf("heap regions ok\n");
     return 0;
 }

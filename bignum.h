@@ -1,6 +1,6 @@
 #ifndef BIGNUM_H
 #define BIGNUM_H
-/* Довільна точність без ділення "по слову" (лише генерик): використовується RSA (до 4096 біт),
+/* Довільна точність: використовується RSA (до 4096 біт),
  * P-256 (256 біт, модуль поля і порядок кривої) і X25519 (256 біт, модуль 2^255-19).
  * Усі функції беруть явну кількість 32-бітних слів nw (молодше слово - d[0]) і не виділяють пам'ять. */
 #include <stdint.h>
@@ -13,7 +13,7 @@ uint32_t bn_sub(uint32_t *r, const uint32_t *a, const uint32_t *b, int nw);     
 uint32_t bn_shl1(uint32_t *r, int nw);                                          /* r <<= 1; повертає виштовхнутий старший біт */
 
 void bn_mul(uint32_t *r /* 2*nw */, const uint32_t *a, const uint32_t *b, int nw);
-void bn_mod(uint32_t *r /* nw */, const uint32_t *a, int awords, const uint32_t *m, int nw);  /* r = a mod m (бінарне ділення) */
+void bn_mod(uint32_t *r /* nw */, const uint32_t *a, int awords, const uint32_t *m, int nw);  /* r = a mod m; awords <= 2 * BN_MAX_WORDS */
 void bn_mulmod(uint32_t *r, const uint32_t *a, const uint32_t *b, const uint32_t *m, int nw); /* r = a*b mod m */
 void bn_addmod(uint32_t *r, const uint32_t *a, const uint32_t *b, const uint32_t *m, int nw);
 void bn_submod(uint32_t *r, const uint32_t *a, const uint32_t *b, const uint32_t *m, int nw);

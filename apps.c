@@ -1,4 +1,4 @@
-/* Калькулятор і Малювальник: вікна програм. Обчислення - calc.c, запис малюнків - png.c, читання - img.c. */
+/* Калькулятор і Freedom Draw: вікна програм. Обчислення - calc.c, запис малюнків - png.c, читання - img.c. */
 #include "apps.h"
 #include "ui.h"
 #include "calc.h"
@@ -54,7 +54,7 @@ void calc_input(uint8_t b) {
 void calc_copy(void) { calc_plain(&calc, ui_clip, sizeof ui_clip); }
 void calc_insert(void) { calc_paste(&calc, ui_clip); }
 
-/* ================= малювальник ================= */
+/* ================= Freedom Draw ================= */
 #define PIX ((size_t)DRAW_W * DRAW_H)
 #define UNDO 6
 enum { T_PEN, T_ERASE, T_LINE, T_RECT, T_OVAL, T_FILL, TOOLS };

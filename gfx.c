@@ -1,4 +1,4 @@
-/* Графіка: режим 1024x768x32, задній буфер, прямокутники, текст UTF-8 растровим шрифтом.
+/* Графіка: режим 32 біти (типово 1024x768), задній буфер, прямокутники, текст UTF-8 растровим шрифтом.
  * Режим вмикається або через Bochs VBE (QEMU/VirtualBox, знаходимо відеокарту через PCI),
  * або береться готовий кадровий буфер, який передав GRUB (справжнє "залізо"). */
 #include "gfx.h"
@@ -13,11 +13,19 @@ static int cx0, cy0, cx1, cy1;       /* прямокутник відсікан�
 static int bx0, by0, bx1, by1;       /* межі кадру: відсікання ніколи не виходить за них */
 static int can_exit_mode;
 static int bochs_mode;
+static int switchable;               /* є Bochs VBE: режим можна змінювати */
+static uint32_t vram;                /* відеопам'ять, байтів */
 
+const struct gfx_mode gfx_modes[GFX_MODES] = { { 800, 600 }, { 1024, 768 }, { 1280, 720 }, { 1280, 1024 }, { 1600, 900 }, { GFX_MAX_W, GFX_MAX_H } };
+
+#ifdef GFX_FAKE_PORTS                /* тести на хості: відеокарту імітує сам тест */
+void outw(uint16_t p, uint16_t v); uint16_t inw(uint16_t p); void outl(uint16_t p, uint32_t v); uint32_t inl(uint16_t p);
+#else
 static inline void outw(uint16_t p, uint16_t v) { __asm__ volatile("outw %0, %1" : : "a"(v), "Nd"(p)); }
 static inline uint16_t inw(uint16_t p) { uint16_t v; __asm__ volatile("inw %1, %0" : "=a"(v) : "Nd"(p)); return v; }
 static inline void outl(uint16_t p, uint32_t v) { __asm__ volatile("outl %0, %1" : : "a"(v), "Nd"(p)); }
 static inline uint32_t inl(uint16_t p) { uint32_t v; __asm__ volatile("inl %1, %0" : "=a"(v) : "Nd"(p)); return v; }
+#endif
 
 static uint32_t pci_read(int bus, int dev, int fn, int off) {
     outl(0xCF8, 0x80000000u | ((uint32_t)bus << 16) | ((uint32_t)dev << 11) | ((uint32_t)fn << 8) | (uint32_t)(off & 0xFC));
@@ -40,27 +48,46 @@ static int find_vga(uint32_t *bar0) {            /* QEMU std VGA (1234:1111) і 
 
 static void vbe_w(uint16_t idx, uint16_t val) { outw(0x1CE, idx); outw(0x1CF, val); }
 
+static uint16_t vbe_r(uint16_t idx) { outw(0x1CE, idx); return inw(0x1CF); }
+static void vbe_mode(int w, int h) {             /* вимкнути, налаштувати, ввімкнути з лінійним буфером */
+    vbe_w(4, 0);
+    vbe_w(1, (uint16_t)w); vbe_w(2, (uint16_t)h); vbe_w(3, 32);
+    vbe_w(4, 0x41);
+}
+static int vbe_present(void) { uint16_t id = vbe_r(0); return id >= 0xB0C4 && id <= 0xB0CF; }
+static void vbe_probe(void) {
+    switchable = 1;
+    vram = (uint32_t)vbe_r(0x0A) * 65536u;       /* старі версії не кажуть: вважаємо, що 4 МБ */
+    if (!vram) vram = 4u << 20;
+}
+
 int gfx_init(const struct fbinfo *mb) {
     uintptr_t addr; uint32_t pitch; int w, h;
     if (!paging_cr3()) return GFX_ENOPAGING;
+    switchable = 0; vram = 0;
     if (mb) {
         if (mb->bpp != 32 || mb->type != 1) return GFX_EFORMAT;
         addr = mb->addr; pitch = mb->pitch; w = (int)mb->w; h = (int)mb->h;
         bochs_mode = 0; can_exit_mode = 0;
+        uint32_t bar;                            /* GRUB у QEMU/VirtualBox: та сама карта, режим зможемо змінити */
+        if (find_vga(&bar) && addr == bar && vbe_present()) vbe_probe();
     } else {
         uint32_t bar;
         if (!find_vga(&bar)) return GFX_ENODEV;
-        outw(0x1CE, 0);
-        uint16_t id = inw(0x1CF);
-        if (id < 0xB0C4 || id > 0xB0CF) return GFX_ENODEV;
+        if (!vbe_present()) return GFX_ENODEV;
+        vbe_probe();
         w = 1024; h = 768;
-        vbe_w(4, 0);                             /* вимкнути, налаштувати, ввімкнути з лінійним буфером */
-        vbe_w(1, (uint16_t)w); vbe_w(2, (uint16_t)h); vbe_w(3, 32);
-        vbe_w(4, 0x41);
+        vbe_mode(w, h);
         addr = bar; pitch = (uint32_t)w * 4;
         bochs_mode = 1; can_exit_mode = 1;
     }
-    for (uintptr_t a = addr & ~(FRAME_SIZE - 1); a < addr + pitch * (uint32_t)h; a += FRAME_SIZE)
+    uint32_t span = pitch * (uint32_t)h;
+    if (switchable) {                            /* одразу відображаємо все, що знадобиться найбільшому режиму */
+        uint32_t most = (uint32_t)GFX_MAX_W * GFX_MAX_H * 4;
+        if (most > vram) most = vram;
+        if (most > span) span = most;
+    }
+    for (uintptr_t a = addr & ~(FRAME_SIZE - 1); a < addr + span; a += FRAME_SIZE)
         paging_map(a, a, PAGE_WRITE);            /* кадровий буфер лежить поза RAM - відображаємо його */
     bb = kmalloc((uint32_t)w * (uint32_t)h * 4);
     if (!bb) { if (bochs_mode) vbe_w(4, 0); return GFX_ENOMEM; }
@@ -75,6 +102,28 @@ void gfx_exit(void) {
     if (bb) { kfree(bb); bb = 0; }
 }
 int gfx_can_exit(void) { return can_exit_mode; }
+
+int gfx_can_set_mode(int w, int h) {
+    if (!switchable) return 0;
+    for (int i = 0; i < GFX_MODES; i++)
+        if (gfx_modes[i].w == w && gfx_modes[i].h == h) return (uint32_t)w * (uint32_t)h * 4 <= vram;
+    return 0;
+}
+int gfx_set_mode(int w, int h) {
+    if (!bb || !gfx_can_set_mode(w, h)) return GFX_EFORMAT;
+    if (w == W && h == H) return GFX_OK;
+    uint32_t *nb = kmalloc((uint32_t)w * (uint32_t)h * 4);      /* спершу пам'ять: без неї режим не чіпаємо */
+    if (!nb) return GFX_ENOMEM;
+    vbe_mode(w, h);
+    if (vbe_r(1) != w || vbe_r(2) != h) {                       /* карта відмовила: повертаємо як було */
+        vbe_mode(W, H); fb_pitch = (uint32_t)W * 4; kfree(nb);
+        return GFX_EFORMAT;
+    }
+    kfree(bb); bb = nb; W = w; H = h; fb_pitch = (uint32_t)w * 4;
+    for (int i = 0; i < W * H; i++) bb[i] = 0;
+    gfx_bounds(0, 0, W, H);
+    return GFX_OK;
+}
 int gfx_w(void) { return W; }
 int gfx_h(void) { return H; }
 uint32_t *gfx_surface(int *x0, int *y0, int *x1, int *y1) { *x0 = cx0; *y0 = cy0; *x1 = cx1; *y1 = cy1; return bb; }

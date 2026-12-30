@@ -30,14 +30,16 @@ uint32_t pmm_free_count(void);
 
 /* --- купа ядра: kmalloc / kfree --- */
 struct heap_stats {
-    uint32_t used_bytes, free_bytes, blocks, free_blocks, largest_free;
+    size_t used_bytes, free_bytes, blocks, free_blocks, largest_free;
 };
-void  heap_init(void *start, uint32_t size);
+void  heap_init(void *start, size_t size);
+int   heap_add(void *start, size_t size);              /* ще одна ділянка пам'яті, не суміжна з першою; 0 = ok */
 void *kmalloc(uint32_t n);
 void  kfree(void *p);
 void  heap_get_stats(struct heap_stats *st);
 
-/* Адреса для DMA: карти знають лише фізичні 32-бітні. Купа ядра відображена virt == phys і лежить нижче 4 ГБ. */
+/* Адреса для DMA: карти знають лише фізичні 32-бітні. Купа ядра відображена virt == phys;
+ * драйвери беруть буфери при старті, коли купа ще роздає пам'ять нижче 4 ГБ. */
 static inline uint32_t dma(const volatile void *p) { return (uint32_t)(uintptr_t)p; }
 
 /* --- сторінкова адресація (paging, 4 КБ сторінки) --- */
@@ -46,6 +48,7 @@ static inline uint32_t dma(const volatile void *p) { return (uint32_t)(uintptr_t
 #define PAGE_USER    4u
 #define PAGE_NONE    (~(uintptr_t)0)
 void      paging_init(uintptr_t ram_top);                /* identity-map RAM і перехід на власні таблиці */
+int       paging_map_big(uintptr_t start, uintptr_t end); /* identity-map сторінками 2 МБ (межі кратні 2 МБ); 0 = ok */
 int       paging_map(uintptr_t virt, uintptr_t phys, uint32_t flags); /* 0 = ok */
 void      paging_unmap(uintptr_t virt);
 uintptr_t paging_translate(uintptr_t virt);              /* фізична адреса або PAGE_NONE */

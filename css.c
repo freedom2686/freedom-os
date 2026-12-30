@@ -33,7 +33,7 @@ const size_t style_size = sizeof(struct style);
     X(OVERFLOW_X, "overflow-x") X(OVERFLOW_Y, "overflow-y") X(OVERFLOW_WRAP, "overflow-wrap") X(PADDING, "padding") X(PADDING_T, "padding-top") X(PADDING_R, "padding-right") \
     X(PADDING_B, "padding-bottom") X(PADDING_L, "padding-left") X(PLACE_ITEMS, "place-items") X(POSITION, "position") X(RIGHT, "right") X(ROW_GAP, "row-gap") \
     X(TEXT_ALIGN, "text-align") X(TEXT_DECO, "text-decoration") X(TEXT_DECO_LINE, "text-decoration-line") X(TEXT_TRANSFORM, "text-transform") X(TOP, "top") \
-    X(TRANSFORM, "transform") X(VALIGN, "vertical-align") X(VISIBILITY, "visibility") X(WHITE_SPACE, "white-space") X(WIDTH, "width") X(WORD_BREAK, "word-break") \
+    X(TRANSFORM, "transform") X(VALIGN, "vertical-align") X(VISIBILITY, "visibility") X(POINTER, "pointer-events") X(WHITE_SPACE, "white-space") X(WIDTH, "width") X(WORD_BREAK, "word-break") \
     X(WORD_WRAP, "word-wrap") X(Z_INDEX, "z-index")
 #define X(id, s) P_##id,
 enum { P_CUSTOM, PROPS(X) P_COUNT };
@@ -1200,6 +1200,7 @@ static void apply(struct css *c, const struct env *e, struct style *st, const st
     case P_MIN_H: set_len(e, &st->minh, v); break;
     case P_MAX_H: set_len(e, &st->maxh, v); break;
     case P_OPACITY: st->opac = alpha(v); break;
+    case P_POINTER: st->nohit = ieq(v, "none"); break;
     case P_VISIBILITY: k = kw(v, "visible hidden collapse"); if (k >= 0) st->hidden = k > 0; break;
     case P_OVERFLOW: case P_OVERFLOW_X: case P_OVERFLOW_Y: k = kw(v, "hidden clip") >= 0 ? 1 : kw(v, "auto scroll") >= 0 ? 2 : 0;
         if (prop != P_OVERFLOW_Y) st->clipx = k == 2;       /* прокрутки всередині сторінки немає: ширше за рамку обрізаємо, нижче - показуємо */
@@ -1400,7 +1401,7 @@ static void compute(struct css *c, struct node *n, const struct style *pa, struc
     budget = 200000;
     memset(st, 0, sizeof *st);
     st->color = pa->color; st->fs = pa->fs; st->lh = pa->lh; st->bold = pa->bold; st->italic = pa->italic; st->underline = pa->underline; st->strike = pa->strike; st->align = pa->align;
-    st->ws = pa->ws; st->tt = pa->tt; st->list = pa->list; st->hidden = pa->hidden; st->spacing = pa->spacing; st->collapse = pa->collapse; st->breakw = pa->breakw; st->vars = pa->vars; st->mono = pa->mono; st->ls = pa->ls;
+    st->ws = pa->ws; st->tt = pa->tt; st->list = pa->list; st->hidden = pa->hidden; st->nohit = pa->nohit; st->spacing = pa->spacing; st->collapse = pa->collapse; st->breakw = pa->breakw; st->vars = pa->vars; st->mono = pa->mono; st->ls = pa->ls;
     st->fill = pa->fill; st->stroke = pa->stroke; st->strokew = pa->strokew; st->evenodd = pa->evenodd; st->cap = pa->cap; st->join = pa->join; st->fillop = pa->fillop; st->strokeop = pa->strokeop;
     st->opac = st->stopop = 255; st->stopc = 0xFF000000u; st->fitx = st->fity = (struct len){ 1, 0, 5000 };
     st->shrink = 100; st->span = st->rspan = 1; st->bgrepx = st->bgrepy = 1; st->bgx = st->bgy = plen(0);

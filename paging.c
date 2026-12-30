@@ -9,6 +9,8 @@
 #define ENTRIES   512
 #define USER_SLOT 1                   /* USER_BASE >> 39 */
 #define ADDR_MASK 0x000FFFFFFFFFF000ull
+#define PAGE_BIG  0x80u                /* запис PD: сторінка 2 МБ, таблиці PT немає */
+#define BIG_SIZE  ((uintptr_t)2 << 20)
 
 typedef uint64_t pte_t;
 
@@ -29,7 +31,7 @@ static pte_t *walk(pte_t *root, uintptr_t virt, pte_t need) {
     need |= PAGE_PRESENT;
     for (int level = 3; level > 0; level--) {
         pte_t e = t[index_of(virt, level)];
-        if ((e & need) != need) return 0;
+        if ((e & need) != need || (e & PAGE_BIG)) return 0;
         t = table_of(e);
     }
     return &t[index_of(virt, 0)];
@@ -69,6 +71,26 @@ uintptr_t paging_translate(uintptr_t virt) {
     pte_t *e = walk(pml4, virt, 0);
     if (!e || !(*e & PAGE_PRESENT)) return PAGE_NONE;
     return (uintptr_t)(*e & ADDR_MASK) | (virt & (FRAME_SIZE - 1));
+}
+
+/* Пам'ять вище 4 ГБ: сторінки по 2 МБ, інакше таблиці з'їли б чимало молодшої пам'яті. Її має лише купа ядра. */
+int paging_map_big(uintptr_t start, uintptr_t end) {
+    for (uintptr_t a = start; a < end; a += BIG_SIZE) {
+        pte_t *t = pml4;
+        for (int level = 3; level > 1; level--) {
+            pte_t *e = &t[index_of(a, level)];
+            if (!(*e & PAGE_PRESENT)) {
+                uintptr_t n = pmm_alloc();
+                if (!n) return -1;
+                zero_page((pte_t *)n);
+                *e = n | PAGE_PRESENT | PAGE_WRITE;
+            }
+            t = table_of(*e);
+        }
+        t[index_of(a, 1)] = a | PAGE_PRESENT | PAGE_WRITE | PAGE_BIG;
+        flush(a);
+    }
+    return 0;
 }
 
 uintptr_t paging_cr3(void) { return (uintptr_t)pml4; }

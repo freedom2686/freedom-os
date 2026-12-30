@@ -30,7 +30,8 @@ struct bitmap *anim_at(const struct anim *a, uint32_t t) {
     while (i < a->n - 1 && left >= a->delay[i]) left -= a->delay[i++];
     return a->fr[i];
 }
-#define PIX_LIMIT (96u * 1024 * 1024)                    /* на всі готові копії разом */
+size_t web_memory = 384u << 20;
+#define PIX_LIMIT (web_memory / 4)                       /* на всі готові копії разом */
 static size_t pixels;
 static void drop_copy(struct rimg *r, int i) {
     if (!r->sc[i]) return;
@@ -1725,6 +1726,7 @@ struct view *layout(struct doc *d, struct css *c, struct pool *tmp, int vw, int 
         struct ditem *q = &v->it[i];
         int e = q->y + q->h;
         if (e > q->cy1) e = q->cy1;
+        q->nohit = q->node && q->node->st && q->node->st->nohit;
         if (e > h && q->x < vw && q->kind != IT_SHADOW && (q->kind != IT_BOX || q->bg >> 24)) h = e;
         if (q->link == -2) {                                 /* абсолютний елемент усередині посилання */
             q->link = -1;
@@ -1740,7 +1742,7 @@ struct view *layout(struct doc *d, struct css *c, struct pool *tmp, int vw, int 
 const struct ditem *view_hit(const struct view *v, int x, int y) {
     for (uint32_t i = v->n; i--;) {
         const struct ditem *q = &v->it[i];
-        if (q->node && q->kind != IT_SHADOW && x >= q->x && x < q->x + q->w && y >= q->y && y < q->y + q->h && x >= q->cx0 && x < q->cx1 && y >= q->cy0 && y < q->cy1) return q;
+        if (q->node && !q->nohit && q->kind != IT_SHADOW && x >= q->x && x < q->x + q->w && y >= q->y && y < q->y + q->h && x >= q->cx0 && x < q->cx1 && y >= q->cy0 && y < q->cy1) return q;
     }
     return 0;
 }

@@ -103,7 +103,7 @@ static void mark_children(struct marker *m, struct gch *g) {
     switch (g->cls) {
     case C_ARR: for (uint32_t i = 0; i < o->u.a.n; i++) mark_v(m, o->u.a.v[i]); break;
     case C_FUNC: mark(m, o->u.f.env); mark_v(m, o->u.f.self); mark(m, o->u.f.home); break;
-    case C_BOUND: mark_v(m, o->u.b.fn); mark_v(m, o->u.b.self); mark(m, o->u.b.args); break;
+    case C_BOUND: case C_PROXY: mark_v(m, o->u.b.fn); mark_v(m, o->u.b.self); mark(m, o->u.b.args); break;
     case C_MAP: for (uint32_t i = 0; i < o->u.m.n; i++) { mark_v(m, o->u.m.e[i].k); mark_v(m, o->u.m.e[i].v); } break;
     case C_REGEX: mark(m, o->u.r.src); mark(m, o->u.r.flags); break;
     case C_BOX: mark_v(m, o->u.box); break;
@@ -351,6 +351,31 @@ int prop_del(struct js *j, struct jobj *o, struct jstr *k) {
     if (o->nidx) reindex(j, o, o->nidx);
     return 1;
 }
+static int deep(struct js *j);
+/* ---- Proxy ---- */
+static inline jv keyv(struct jstr *k) { return (jv){ k->interned ? V_STR : V_SYM, { .s = k } }; }
+jv px_trap(struct js *j, struct jobj *o, const char *name) {
+    if (j->thrown || deep(j)) return UNDEF;
+    if (o->u.b.self.t != V_OBJ) return throw_err(j, ERR_TYPE, "Cannot use a proxy that has been revoked", 0);
+    jv t = get_k(j, o->u.b.self, atom(j, name));
+    return callable(t) ? t : UNDEF;
+}
+static jv px_call(struct js *j, struct jobj *o, jv trap, struct jstr *k, jv a, jv b) { jv v[4] = { o->u.b.fn, keyv(k), a, b }; return call(j, trap, o->u.b.self, 4, v); }
+int del_key(struct js *j, struct jobj *o, struct jstr *k) {
+    uint32_t i;
+    if (o->g.cls == C_PROXY) { jv t = px_trap(j, o, "deleteProperty"); if (j->thrown) return 0; return t.t == V_OBJ ? truthy(px_call(j, o, t, k, UNDEF, UNDEF)) : del_key(j, o->u.b.fn.v.o, k); }
+    if (o->g.cls == C_ARR && arr_index(k, &i)) { if (i < o->u.a.n) o->u.a.v[i].t = V_HOLE; return 1; }
+    return prop_del(j, o, k);
+}
+struct jobj *proto_get(struct js *j, struct jobj *o) {
+    while (o->g.cls == C_PROXY) {
+        jv t = px_trap(j, o, "getPrototypeOf");
+        if (j->thrown) return 0;
+        if (t.t == V_OBJ) { jv r = call(j, t, o->u.b.self, 1, &o->u.b.fn); return r.t == V_OBJ ? r.v.o : 0; }
+        o = o->u.b.fn.v.o;
+    }
+    return o->proto;
+}
 int arr_index(const struct jstr *k, uint32_t *i) {
     if (!k->s || !k->len || k->len > 9 || k->s[0] < '0' || k->s[0] > '9' || (k->s[0] == '0' && k->len > 1)) return 0;
     uint32_t v = 0;
@@ -385,6 +410,11 @@ static jv utf8_at(struct js *j, struct jstr *s, uint32_t i) {      /* i-й си�
 }
 static jv lookup(struct js *j, struct jobj *o, struct jstr *k, jv self) {
     for (; o; o = o->proto) {
+        if (o->g.cls == C_PROXY) {
+            jv t = px_trap(j, o, "get");
+            if (j->thrown) return UNDEF;
+            return t.t == V_OBJ ? px_call(j, o, t, k, self, UNDEF) : lookup(j, o->u.b.fn.v.o, k, self);
+        }
         struct prop *p = prop_find(o, k);
         if (p) { if (!(p->fl & P_ACC)) return p->v; jv g = p->v.v.o->u.a.v[0]; return g.t == V_OBJ ? call(j, g, self, 0, 0) : UNDEF; }
         uint32_t i;
@@ -395,6 +425,7 @@ static jv lookup(struct js *j, struct jobj *o, struct jstr *k, jv self) {
     }
     return UNDEF;
 }
+jv get_on(struct js *j, struct jobj *o, struct jstr *k, jv self) { return lookup(j, o, k, self); }
 jv get_k(struct js *j, jv o, struct jstr *k) {
     struct jobj *p = proto_of(j, o);
     if (!p) {
@@ -436,6 +467,13 @@ void set_k(struct js *j, jv ov, struct jstr *k, jv v) {
         if (arr_index(k, &i)) { set_idx(j, o, i, v); return; }
     }
     for (struct jobj *q = o; q; q = q->proto) {
+        while (q->g.cls == C_PROXY) {
+            jv t = px_trap(j, q, "set");
+            if (j->thrown) return;
+            if (t.t == V_OBJ) { if (!truthy(px_call(j, q, t, k, v, ov)) && !j->thrown) throw_err(j, ERR_TYPE, "'set' on proxy: trap returned falsish for property '%s'", k->s ? k->s : ""); return; }
+            if (q == o) { set_k(j, q->u.b.fn, k, v); return; }
+            q = q->u.b.fn.v.o;
+        }
         struct prop *p = prop_find(q, k);
         if (!p) continue;
         if (p->fl & P_ACC) { jv s = p->v.v.o->u.a.v[1]; if (s.t == V_OBJ) call(j, s, ov, 1, &v); return; }
@@ -456,6 +494,14 @@ void set_v(struct js *j, jv o, jv k, jv v) {
 int has_prop(struct js *j, struct jobj *o, jv k, int own) {
     struct jstr *s = to_key(j, k); uint32_t i;
     for (; o; o = o->proto) {
+        if (j->thrown) return 0;
+        if (o->g.cls == C_PROXY) {
+            jv t = px_trap(j, o, own ? "getOwnPropertyDescriptor" : "has");
+            if (j->thrown) return 0;
+            if (t.t != V_OBJ) return has_prop(j, o->u.b.fn.v.o, k, own);
+            jv r = px_call(j, o, t, s, UNDEF, UNDEF);
+            return own ? r.t == V_OBJ : truthy(r);
+        }
         if (prop_find(o, s)) return 1;
         if (o->g.cls == C_ARR && (s == j->k_length || (arr_index(s, &i) && i < o->u.a.n && o->u.a.v[i].t != V_HOLE))) return 1;
         if (own) return 0;
@@ -727,6 +773,7 @@ static int burn(struct js *j) {                             /* раз на ба�
     }
     return 0;
 }
+
 static int deep(struct js *j) {
     if ((uintptr_t)__builtin_frame_address(0) > j->stack_lim) return 0;
     throw_err(j, ERR_RANGE, "Maximum call stack size exceeded", 0);
@@ -846,7 +893,14 @@ static void destructure(struct js *j, const struct an *t, jv v, struct frame *f,
     for (const struct an *q = t->a; q && !j->thrown; q = q->next) {
         if ((q->fl & 15) == PR_SPREAD) {
             struct jobj *r = obj_new(j, C_OBJ, j->ob_p);
-            if (v.t == V_OBJ) {
+            if (is_cls(v, C_PROXY)) {
+                struct jobj *ks = own_keys(j, v, K_KEYS);
+                for (uint32_t i = 0; i < ks->u.a.n && !j->thrown; i++) {
+                    struct jstr *k = to_key(j, ks->u.a.v[i]); int skip = 0;
+                    for (uint32_t s = 0; s < seen->u.a.n; s++) if (seen->u.a.v[s].v.s == k) skip = 1;
+                    if (!skip) prop_def(j, r, k, get_k(j, v, k), P_ALL);
+                }
+            } else if (v.t == V_OBJ) {
                 struct jobj *o = v.v.o;
                 for (uint32_t i = 0; o->g.cls == C_ARR && i < o->u.a.n; i++) set_v(j, jobjv(r), jstrv(num_str(j, i)), o->u.a.v[i]);
                 for (uint32_t i = 0; i < o->np; i++) {
@@ -906,11 +960,11 @@ static jv arith(struct js *j, int op, jv a, jv b) {
         { double x = to_num(j, a), y = to_num(j, b); return jbool(op == '<' ? x < y : op == '>' ? x > y : op == 'l' ? x <= y : x >= y); }
     case 'i': {
         if (!callable(b)) return throw_err(j, ERR_TYPE, "Right-hand side of 'instanceof' is not callable", 0);
-        while (is_cls(b, C_BOUND)) b = b.v.o->u.b.fn;
+        while (is_cls(b, C_BOUND) || is_cls(b, C_PROXY)) b = b.v.o->u.b.fn;
         struct prop *hi = j->k_hasinst ? prop_find(b.v.o, j->k_hasinst) : 0;
         if (hi && callable(hi->v)) return jbool(truthy(call(j, hi->v, b, 1, &a)));
         jv p = get_k(j, b, j->k_proto);
-        if (a.t == V_OBJ && p.t == V_OBJ) for (struct jobj *o = a.v.o->proto; o; o = o->proto) if (o == p.v.o) return jbool(1);
+        if (a.t == V_OBJ && p.t == V_OBJ) for (struct jobj *o = proto_get(j, a.v.o); o && !j->thrown; o = proto_get(j, o)) if (o == p.v.o) return jbool(1);
         return jbool(0);
     }
     case 'o': if (b.t != V_OBJ) return throw_err(j, ERR_TYPE, "Cannot use 'in' operator to search in a non-object", 0); return jbool(has_prop(j, b.v.o, a, 0));
@@ -1046,6 +1100,7 @@ static jv ev_object(struct js *j, const struct an *n, struct frame *f) {
             if (s.t == V_STR) for (uint32_t i = 0; i < s.v.s->chars; i++) set_v(j, jobjv(o), jnum(i), utf8_at(j, s.v.s, i));
             if (s.t != V_OBJ) continue;
             struct jobj *so = s.v.o;
+            if (so->g.cls == C_PROXY) { struct jobj *ks = own_keys(j, s, K_KEYS); for (uint32_t i = 0; i < ks->u.a.n && !j->thrown; i++) { struct jstr *k = to_key(j, ks->u.a.v[i]); prop_def(j, o, k, get_k(j, s, k), P_ALL); } continue; }
             for (uint32_t i = 0; so->g.cls == C_ARR && i < so->u.a.n; i++) if (so->u.a.v[i].t != V_HOLE) set_v(j, jobjv(o), jnum(i), so->u.a.v[i]);
             for (uint32_t i = 0; i < so->np && !j->thrown; i++) if (so->p[i].fl & P_ENUM) { struct jstr *k = so->p[i].k; prop_def(j, o, k, get_k(j, s, k), P_ALL); }
             continue;
@@ -1120,9 +1175,8 @@ static jv ev(struct js *j, const struct an *n, struct frame *f) {
             a = ev(j, t->a, f); if (j->thrown) return UNDEF;
             b = ref_key(j, t, f); if (j->thrown) return UNDEF;
             if (a.t != V_OBJ) return jbool(1);
-            struct jstr *k = to_key(j, b); uint32_t i;
-            if (a.v.o->g.cls == C_ARR && arr_index(k, &i)) { if (i < a.v.o->u.a.n) a.v.o->u.a.v[i].t = V_HOLE; return jbool(1); }
-            return prop_del(j, a.v.o, k) ? jbool(1) : throw_err(j, ERR_TYPE, "Cannot delete property '%s'", k->s);
+            struct jstr *k = to_key(j, b);
+            return del_key(j, a.v.o, k) ? jbool(1) : j->thrown ? UNDEF : throw_err(j, ERR_TYPE, "Cannot delete property '%s'", k->s);
         }
         a = ev(j, n->a, f);
         if (j->thrown) return UNDEF;
@@ -1233,7 +1287,8 @@ static int ex_for(struct js *j, const struct an *n, struct frame *f, struct jstr
         if (n->op == S_FOROF) { iterate(j, v, forof_cb, &l); return j->thrown ? X_THROW : l.r; }
         struct jobj *keys = arr_new(j, 8);
         if (v.t == V_STR) for (uint32_t i = 0; i < v.v.s->chars; i++) arr_push(j, keys, jstrv(num_str(j, i)));
-        for (struct jobj *p = v.t == V_OBJ ? v.v.o : 0; p; p = p->proto) {
+        for (struct jobj *p = v.t == V_OBJ ? v.v.o : 0; p && !j->thrown; p = proto_get(j, p)) {
+            if (p->g.cls == C_PROXY) { struct jobj *ks = own_keys(j, jobjv(p), K_KEYS); for (uint32_t i = 0; i < ks->u.a.n; i++) arr_push(j, keys, ks->u.a.v[i]); continue; }
             for (uint32_t i = 0; p->g.cls == C_ARR && i < p->u.a.n; i++) if (p->u.a.v[i].t != V_HOLE) arr_push(j, keys, jstrv(num_str(j, i)));
             uint32_t base = keys->u.a.n;
             for (uint32_t i = 0; i < p->np; i++) {
@@ -1458,6 +1513,15 @@ jv call(struct js *j, jv fv, jv self, int argc, jv *argv) {
     if (j->thrown) return UNDEF;
     if (!callable(fv)) return throw_err(j, ERR_TYPE, "Value is not a function", 0);
     struct jobj *f = fv.v.o;
+    if (f->g.cls == C_PROXY) {
+        jv t = px_trap(j, f, "apply");
+        if (j->thrown) return UNDEF;
+        if (t.t != V_OBJ) return call(j, f->u.b.fn, self, argc, argv);
+        struct jobj *a = arr_new(j, 4);
+        for (int i = 0; i < argc; i++) arr_push(j, a, argv[i]);
+        jv v[3] = { f->u.b.fn, self, jobjv(a) };
+        return call(j, t, f->u.b.self, 3, v);
+    }
     if (f->g.cls == C_FUNC) { if (f->g.fl & O_SET) return throw_err(j, ERR_TYPE, "Class constructor cannot be invoked without 'new'", 0); return invoke(j, f, &self, argc, argv, 0); }
     if (deep(j)) return UNDEF;
     if (f->g.cls == C_NATIVE) return f->u.n.fn ? f->u.n.fn(j, self, argc, argv, f->u.n.magic) : throw_err(j, ERR_TYPE, "Class constructor cannot be invoked without 'new'", 0);
@@ -1470,6 +1534,15 @@ jv construct(struct js *j, jv fv, int argc, jv *argv, jv newt) {
     if (j->thrown || deep(j)) return UNDEF;
     if (!callable(fv)) return throw_err(j, ERR_TYPE, "Value is not a constructor", 0);
     struct jobj *f = fv.v.o;
+    if (f->g.cls == C_PROXY) {
+        jv t = px_trap(j, f, "construct");
+        if (j->thrown) return UNDEF;
+        if (t.t != V_OBJ) return construct(j, f->u.b.fn, argc, argv, newt.v.o == f ? f->u.b.fn : newt);
+        struct jobj *a = arr_new(j, 4);
+        for (int i = 0; i < argc; i++) arr_push(j, a, argv[i]);
+        jv v[3] = { f->u.b.fn, jobjv(a), newt }, r = call(j, t, f->u.b.self, 3, v);
+        return j->thrown || r.t == V_OBJ ? r : throw_err(j, ERR_TYPE, "proxy [[Construct]] must return an object", 0);
+    }
     if (f->g.cls == C_BOUND) {
         struct jobj *a = arr_new(j, 8);
         for (uint32_t i = 0; i < f->u.b.args->u.a.n; i++) arr_push(j, a, f->u.b.args->u.a.v[i]);

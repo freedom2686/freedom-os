@@ -184,6 +184,9 @@ static void dhcp_rx(struct netif *nif, const uint8_t *d, uint32_t len) {
     } else if (type == 6 && nif->cfg != CFG_DISCOVER) dhcp_restart(nif);
 }
 
+/* ---- запит по UDP, один за раз ---- */
+static struct { int used; uint32_t ip; uint16_t port, sport; uint8_t *buf; uint32_t max; volatile int got; } uq;
+
 /* ================= DNS ================= */
 #define DNS_Q 4
 #define DNS_C 8
@@ -259,7 +262,7 @@ static void icmp_rx(struct netif *nif, const uint8_t *smac, uint32_t src, const 
 }
 
 /* ================= TCP ================= */
-#define TCP_N 8
+#define TCP_N 16
 #define RXCAP 65536u
 #define TXCAP 4096u
 enum { TS_FREE, TS_SYN, TS_EST, TS_CLOSING };
@@ -418,6 +421,10 @@ void net_rx(int idx, const uint8_t *f, uint32_t len) {
         if (get16(p + 6) && l4_csum(src, dst, 17, p, n)) return;
         uint32_t dp = get16(p + 2), sp = get16(p);
         if (dp == 68 && sp == 67) dhcp_rx(nif, p + 8, n - 8);
+        else if (uq.used && uq.got < 0 && sp == uq.port && dp == uq.sport && src == uq.ip && dst == nif->ip) {
+            uint32_t k = n - 8 < uq.max ? n - 8 : uq.max;
+            memcpy(uq.buf, p + 8, k); uq.got = (int)k;
+        }
         else if (sp == 53 && nif->ip && dst == nif->ip) dns_rx(src, (uint16_t)dp, p + 8, n - 8);
         return;
     }
@@ -551,6 +558,27 @@ int net_ping(uint32_t ip, uint32_t *ms, volatile int *abort) {
     }
     *ms = (ping.got - ping.sent) * (1000 / HZ);
     return NET_OK;
+}
+
+int net_udp_query(uint32_t ip, uint16_t port, const void *req, uint32_t n, void *resp, uint32_t max, uint32_t timeout) {
+    struct netif *nif; uint8_t mac[6];
+    if (n > 512) return NET_EINVAL;
+    int r = route(ip, &nif, mac, 0);
+    if (r) return r;
+    uint32_t f = irq_save();
+    if (uq.used) { irq_restore(f); return NET_EBUSY; }
+    uq.used = 1; uq.ip = ip; uq.port = port; uq.sport = (uint16_t)(49152 + rnd32() % 16000);
+    uq.buf = resp; uq.max = max; uq.got = -1;
+    memcpy(pkt + 42, req, n);
+    udp_out(nif, mac, ip, uq.sport, port, n);
+    irq_restore(f);
+    uint32_t t0 = sched_now();
+    while (uq.got < 0 && sched_now() - t0 < timeout) if (!net_poll()) net_idle();
+    f = irq_save();
+    r = uq.got < 0 ? NET_ETIMEOUT : uq.got;
+    uq.used = 0;
+    irq_restore(f);
+    return r;
 }
 
 int net_resolve(const char *host, uint32_t *ip, volatile int *abort) {

@@ -13,7 +13,33 @@ static void hex(const char *s, uint8_t *o, uint32_t *n) {
 }
 static int same(const uint8_t *a, const char *h) { uint8_t b[600]; uint32_t n; hex(h, b, &n); return !memcmp(a, b, n); }
 
+/* еталон: побітове ділення */
+static void slow_mod(uint32_t *r, const uint32_t *a, int aw, const uint32_t *m, int nw) {
+    for (int i = 0; i < nw; i++) r[i] = 0;
+    for (int bit = aw * 32 - 1; bit >= 0; bit--) {
+        uint32_t c = bn_shl1(r, nw);
+        r[0] |= (a[bit / 32] >> (bit % 32)) & 1u;
+        if (c || bn_cmp(r, m, nw) >= 0) bn_sub(r, r, m, nw);
+    }
+}
+static void check_mod(void) {
+    static const uint32_t edge[] = { 0, 1, 2, 0x7FFFFFFF, 0x80000000u, 0x80000001u, 0xFFFFFFFEu, 0xFFFFFFFFu };
+    srand(3);
+    for (int k = 0; k < 60000; k++) {
+        int nw = 1 + rand() % 12, aw = 1 + rand() % (2 * nw + 2);
+        uint32_t a[32], m[16], r[16], q[16];
+        for (int i = 0; i < aw; i++) a[i] = rand() % 3 ? edge[rand() % 8] : (uint32_t)rand() * 2654435761u;      /* крайні цифри: саме на них хибить оцінка частки */
+        for (int i = 0; i < nw; i++) m[i] = rand() % 3 ? edge[rand() % 8] : (uint32_t)rand() * 2654435761u;
+        if (bn_is_zero(m, nw)) m[0] = 1;
+        slow_mod(q, a, aw, m, nw); bn_mod(r, a, aw, m, nw);
+        CHECK(!memcmp(q, r, (size_t)nw * 4));
+    }
+    static uint32_t a[256], m[128], r[128], q[128];
+    for (int k = 0; k < 40; k++) { for (int i = 0; i < 256; i++) a[i] = (uint32_t)rand() * 2654435761u; for (int i = 0; i < 128; i++) m[i] = (uint32_t)rand() * 2654435761u; slow_mod(q, a, 256, m, 128); bn_mod(r, a, 256, m, 128); CHECK(!memcmp(q, r, sizeof q)); }
+}
+
 int main(void) {
+    check_mod();
     uint8_t buf[512];
     uint32_t n256[8], a256[8], r256[8], m256[8], t256[8];
 

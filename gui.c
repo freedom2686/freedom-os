@@ -14,6 +14,7 @@
 #include "browser.h"
 #include "ui.h"
 #include "apps.h"
+#include "clock.h"
 #include "text.h"
 #include "raster.h"
 
@@ -121,7 +122,7 @@ static void hms(uint32_t secs, char *out) {
 }
 
 /* ================= вікна ================= */
-enum { K_TERM, K_FILES, K_NOTES, K_BROWSER, K_NET, K_ABOUT, K_CALC, K_PAINT, K_LOOK, KINDS };      /* у тому ж порядку - значки IC_* */
+enum { K_TERM, K_FILES, K_NOTES, K_BROWSER, K_NET, K_ABOUT, K_CALC, K_PAINT, K_LOOK, K_CLOCK, KINDS };      /* у тому ж порядку - значки IC_* */
 struct win {
     int used, kind, x, y, w, h;
     int sel, dir, scroll;               /* файли: вибраний рядок, поточний каталог, перший видимий рядок */
@@ -152,11 +153,11 @@ static int title_id = -1;
 enum { M_NONE, M_START, M_CTX };
 static struct { int kind, x, y, w, h, n, hover, win, arg; struct { const char *text; int cmd, icon, off; } it[MENU_MAX]; } menu;      /* text = 0 - риска; win, arg - кого стосується */
 enum { C_OPEN = 1, C_LAST = C_OPEN + KINDS - 1, C_REBOOT, C_MIN, C_MAX, C_CLOSE, C_FOPEN, C_FDUP, C_FDEL, C_FNEW, C_DNEW, C_FUP, C_COPY, C_PASTE, C_WIPE, C_SAVE, C_CCOPY, C_CPASTE, C_CRESET,
-       C_BBACK, C_BRELOAD, C_BHOME, C_BLINK, C_BLINKCOPY, C_BURL, C_BPASTE, C_DRAW };      /* C_OPEN + вид вікна; C_DRAW + дія малювальника */
+       C_BBACK, C_BRELOAD, C_BHOME, C_BLINK, C_BLINKCOPY, C_BURL, C_BPASTE, C_DRAW };      /* C_OPEN + вид вікна; C_DRAW + дія Freedom Draw */
 static char menu_link[1024];
 
 static const char *kind_name(int k) {
-    static const char *const n[] = { "Термінал", "Файли", "Блокнот", "Браузер", "Мережа", "Про систему", "Калькулятор", "Малювальник", "Вигляд" };
+    static const char *const n[] = { "Термінал", "Файли", "Блокнот", "Браузер", "Мережа", "Про систему", "Калькулятор", "Freedom Draw", "Вигляд", "Дата й час" };
     return n[k];
 }
 
@@ -186,19 +187,30 @@ static void notes_load(struct win *w) {
     irq_restore(f);
 }
 
+/* Вікно має вміститись на екрані: спершу розмір, потім позиція */
+static void fit_rect(int *x, int *y, int *w, int *h) {
+    int W = gfx_w(), H = gfx_h() - TASK_H;
+    if (*w > W) *w = W;
+    if (*h > H) *h = H;
+    if (*x + *w > W) *x = W - *w;
+    if (*y + *h > H) *y = H - *h;
+    if (*x < 0) *x = 0;
+    if (*y < 0) *y = 0;
+}
+
 static void win_close(int id);
 static int win_open(int kind, const char *path) {
     if (kind != K_FILES && kind != K_NOTES && !(kind == K_PAINT && path))                    /* решта вікон - по одному */
         for (int i = 0; i < MAXW; i++)
             if (wins[i].used && wins[i].kind == kind) { wins[i].minimized = 0; raise_win(i); return i; }
-    if (kind == K_PAINT && path)                               /* малювальник один: нова картинка - у тому самому вікні */
+    if (kind == K_PAINT && path)                               /* Freedom Draw один: нова картинка - у тому самому вікні */
         for (int i = 0; i < MAXW; i++)
             if (wins[i].used && wins[i].kind == kind) { draw_open(path); wins[i].minimized = 0; raise_win(i); return i; }
     int id = -1;
     for (int i = 0; i < MAXW; i++) if (!wins[i].used) { id = i; break; }
     if (id < 0) return -1;
     struct win *w = &wins[id];
-    int off = 24 * (nz % 6), H = gfx_h() - TASK_H;
+    int off = 24 * (nz % 6);
     w->used = 1; w->kind = kind; w->sel = -1; w->dir = w->scroll = 0;
     w->click_tick = 0; w->click_item = -1; w->len = 0; w->text[0] = 0; w->msg[0] = 0; w->path[0] = 0;
     w->maximized = 0; w->minimized = 0;
@@ -211,13 +223,11 @@ static int win_open(int kind, const char *path) {
     case K_NET:   w->x = 200 + off; w->y = 60 + off;  w->w = 600; w->h = 460; w->minw = 580; w->minh = 380; netui_open(); break;
     case K_CALC:  w->x = 620 - off; w->y = 90 + off;  w->w = CALC_WIN_W + 2; w->h = CALC_WIN_H + TITLE_H + 1; w->minw = 250; w->minh = 360; calc_open(); break;
     case K_PAINT: w->x = 40 + off;  w->y = 20 + off;  w->w = DRAW_W + 26; w->h = DRAW_H + 104 + TITLE_H + 1; w->minw = 480; w->minh = 260; break;
-    case K_LOOK:  w->x = 260 + off; w->y = 70 + off;  w->w = 520; w->h = 440; w->minw = 520; w->minh = 440; break;
+    case K_LOOK:  w->x = 260 + off; w->y = 70 + off;  w->w = 520; w->h = 495; w->minw = 520; w->minh = 495; break;
+    case K_CLOCK: w->x = 180 + off; w->y = 30 + off;  w->w = CLOCK_WIN_W + 2; w->h = CLOCK_WIN_H + TITLE_H + 1; w->minw = w->w; w->minh = w->h; break;
     default:      w->x = 330;       w->y = 130;       w->w = 420; w->h = 330; w->minw = 380; w->minh = 300; break;
     }
-    if (w->x < 0) w->x = 0;                                     /* нове вікно завжди цілком на екрані */
-    if (w->x + w->w > gfx_w()) w->x = gfx_w() - w->w;
-    if (w->y + w->h > H) w->y = H - w->h;
-    if (w->y < 0) w->y = 0;
+    fit_rect(&w->x, &w->y, &w->w, &w->h);                       /* нове вікно завжди цілком на екрані */
     if (kind == K_NOTES) {
         scat(scat(w->path, ""), path ? path : "/home/user/untitled.txt");
         notes_load(w);
@@ -258,6 +268,9 @@ static int files_list(int dir, int *out) {          /* спершу катало
 static int wall = 0;                                /* номер шпалер */
 static uint32_t *wall_px;                           /* готове тло на весь екран (0 - забракло пам'яті) */
 static int wall_done = -1;
+static int res_pref = -1;                           /* вибраний режим із gfx_modes (-1 - типовий) */
+static int res_want = -1;                           /* режим, на який треба перемкнутись після кліку */
+static int res_err;                                 /* 1 - останнє перемикання не вдалося */
 #define WALLS 4
 static const char *const wall_name[WALLS] = { "Карпати", "Світанок", "Поле", "Ніч" };
 static const struct { uint32_t a, b, c; int hills; uint32_t h[4]; } walls[WALLS] = {      /* небо згори, посередині, внизу; гори від далеких до близьких */
@@ -301,13 +314,20 @@ static void wall_make(void) {
     }
 }
 #define LOOK_FILE "/home/user/.look"
-static void look_save(void) { char b[8] = { (char)('0' + (ui_font == TF_ARSENAL ? 2 : ui_font == TF_FIXEL)), (char)('0' + wall), '\n', 0 }; fs_write_path(0, LOOK_FILE, b, 3, 0); }
+static void look_save(void) {                       /* шрифт, шпалери і, якщо вибрано, режим */
+    char b[8] = { (char)('0' + (ui_font == TF_ARSENAL ? 2 : ui_font == TF_FIXEL)), (char)('0' + wall), '\n', 0, 0 };
+    uint32_t n = 3;
+    if (res_pref >= 0) { b[2] = (char)('0' + res_pref); b[3] = '\n'; n = 4; }
+    fs_write_path(0, LOOK_FILE, b, n, 0);
+}
 static void look_load(void) {
+    res_pref = -1;
     const struct fs_node *n = fs_get(fs_resolve(0, LOOK_FILE));
     if (!n || n->type != FS_FILE || n->size < 2) return;
     int f = n->data[0] - '0', w = n->data[1] - '0';
     ui_font = f == 0 ? 0 : f == 2 ? TF_ARSENAL : TF_FIXEL;
     if (w >= 0 && w < WALLS) wall = w;
+    if (n->size >= 3 && n->data[2] >= '0' && n->data[2] < '0' + GFX_MODES) res_pref = n->data[2] - '0';
 }
 
 /* ================= малювання ================= */
@@ -448,7 +468,9 @@ static void draw_about(int cx, int cy, int cw, int ch) {
     ui_text(cx + 104, cy + 76, "Версія 1.7, написана мовою C з нуля", 14, 0, UI_DIM);
     gfx_rect(cx + 24, cy + 98, cw - 48, 1, UI_LINE);
 #define LINE(k, v) do { ui_text(cx + 24, y + 6, k, 14, 0, UI_DIM); ui_text_fit(cx + 140, y + 6, cw - 160, v, 14, 0, UI_INK); y += 26; } while (0)
-    b[0] = 0; u2s(sys_ram_kb / 1024, t); scat(scat(b, t), " МБ"); LINE("Пам'ять", b);
+    struct heap_stats hs;
+    heap_get_stats(&hs);
+    b[0] = 0; u2s(sys_ram_kb / 1024, t); scat(scat(b, t), " МБ, вільно "); u2s((uint32_t)(hs.free_bytes >> 20), t); scat(scat(b, t), " МБ"); LINE("Пам'ять", b);
     b[0] = 0;
     if (ata_sectors()) { u2s(ata_sectors() / 2048, t); scat(scat(scat(b, ata_model()), ", "), t); scat(b, " МБ"); } else scat(b, "немає, файли живуть у пам'яті");
     LINE("Диск", b);
@@ -460,9 +482,16 @@ static void draw_about(int cx, int cy, int cw, int ch) {
     LINE("Розкладка", "Alt+Shift перемикає EN / УК");
 }
 
-/* ---- "Вигляд": шрифт і шпалери ---- */
+/* ---- "Вигляд": шрифт, шпалери і роздільна здатність ---- */
 static const struct { int fl; const char *name, *by; } look_fonts[3] = { { TF_FIXEL, "Fixel", "MacPaw, AlfaBravo" }, { TF_ARSENAL, "Arsenal", "Андрій Шевченко" }, { 0, "Roboto", "Google" } };
 static void look_font_box(int i, int cw, int *x, int *w) { *w = (cw - 48 - 24) / 3; *x = 24 + i * (*w + 12); }
+#define RES_Y 344                                   /* перший ряд кнопок режимів */
+static void look_res_box(int i, int cw, int *x, int *y, int *w) { *w = (cw - 48 - 16) / 3; *x = 24 + i % 3 * (*w + 8); *y = RES_Y + i / 3 * 36; }
+static void res_name(int w, int h, char *out) {
+    out[0] = 0; u2s((uint32_t)w, out);
+    char *e = scat(out, "×");
+    u2s((uint32_t)h, e);
+}
 static void draw_look(int cx, int cy, int cw, int ch) {
     int x, wd, x0, y0, x1, y1, save = ui_font;
     gfx_rect(cx, cy, cw, ch, C_WHITE);
@@ -487,12 +516,28 @@ static void draw_look(int cx, int cy, int cw, int ch) {
         for (int yy = 0; yy < th; yy++) for (int xx = 0; xx < tw; xx++) { int X = bx + xx, Y = by + yy; if (X >= x0 && X < x1 && Y >= y0 && Y < y1) bb[Y * W + X] = wall_at(i, xx, yy, tw, th); }
         ui_text(bx + (tw - ui_text_w(wall_name[i], 13, 0)) / 2, by + th + 22, wall_name[i], 13, 0, UI_DIM);
     }
-    ui_text(cx + 24, cy + ch - 22, "Вибір запам'ятовується на диску.", 13, 0, UI_FAINT);
+    ui_text(cx + 24, cy + 330, "Роздільна здатність", 16, 1, UI_INK);
+    int can = 0;
+    for (int i = 0; i < GFX_MODES; i++) {
+        int bx, by, on = gfx_modes[i].w == gfx_w() && gfx_modes[i].h == gfx_h(), ok = gfx_can_set_mode(gfx_modes[i].w, gfx_modes[i].h);
+        char name[24];
+        res_name(gfx_modes[i].w, gfx_modes[i].h, name);
+        look_res_box(i, cw, &bx, &by, &wd);
+        ui_button(cx + bx, cy + by, wd, 30, name, on ? UB_ACCENT : UB_PLAIN, on || ok);
+        can |= ok;
+    }
+    if (res_err) ui_text(cx + 24, cy + ch - 22, "Не вдалося змінити режим: замало пам'яті.", 13, 0, UI_RED);
+    else ui_text(cx + 24, cy + ch - 22, can ? "Вибір запам'ятовується на диску." : "Зміна режиму доступна у QEMU та VirtualBox.", 13, 0, UI_FAINT);
 }
 static void look_click(int x, int y, int cw) {
     int bx, w, tw = (cw - 48 - 36) / 4, th = tw * 3 / 4;
     for (int i = 0; i < 3; i++) { look_font_box(i, cw, &bx, &w); if (x >= bx && x < bx + w && y >= 46 && y < 146) { ui_font = look_fonts[i].fl; look_save(); } }
     for (int i = 0; i < WALLS; i++) if (x >= 24 + i * (tw + 12) && x < 24 + i * (tw + 12) + tw && y >= 196 && y < 196 + th) { wall = i; look_save(); }
+    for (int i = 0; i < GFX_MODES; i++) {
+        int by;
+        look_res_box(i, cw, &bx, &by, &w);
+        if (x >= bx && x < bx + w && y >= by && y < by + 30 && gfx_can_set_mode(gfx_modes[i].w, gfx_modes[i].h)) res_want = i;      /* перемкне задача стільниці */
+    }
 }
 
 #define TB_W 34                                     /* кнопка заголовка */
@@ -551,6 +596,7 @@ static void draw_window(int id, int focused) {
     case K_CALC:  calc_draw(cx, cy, cw, ch); break;
     case K_PAINT: draw_draw(cx, cy, cw, ch); break;
     case K_LOOK:  draw_look(cx, cy, cw, ch); break;
+    case K_CLOCK: clockui_draw(cx, cy, cw, ch); break;
     default:      draw_about(cx, cy, cw, ch); break;
     }
     gfx_noclip();
@@ -591,7 +637,7 @@ static void draw_taskbar(void) {
     ui_round(W - NET_X, y0 + TASK_H / 2 - 4, 8, 8, 4, na ? 0xFF4ADE80 : 0xFF64748B);
     ui_text(W - NET_X + 14, b, na ? (na == net_if(IF_WLAN) ? "Wi-Fi" : "LAN") : "офлайн", 14, 0, na ? 0xE2E8F0 : 0x8FA0B8);
     ui_text(W - 150, b, kb_is_ua() ? "УК" : "EN", 14, 1, 0xFDE68A);
-    char t[12]; hms(sched_now() / 100, t);
+    char t[12]; hms((uint32_t)(clock_local() % 86400), t);
     ui_text(W - 16 - ui_text_w("00:00:00", 14, 0), b, t, 14, 0, 0xF1F5F9);
 }
 
@@ -628,7 +674,7 @@ static void start_menu(void) {
     menu_begin(M_START, -1, 0);
     for (int i = 0; i < 6; i++) menu_add(kind_name(order[i]), C_OPEN + order[i], order[i], 0);
     menu_add(0, 0, -1, 0);
-    menu_add(kind_name(K_NET), C_OPEN + K_NET, K_NET, 0); menu_add(kind_name(K_LOOK), C_OPEN + K_LOOK, K_LOOK, 0); menu_add(kind_name(K_ABOUT), C_OPEN + K_ABOUT, K_ABOUT, 0);
+    menu_add(kind_name(K_NET), C_OPEN + K_NET, K_NET, 0); menu_add(kind_name(K_LOOK), C_OPEN + K_LOOK, K_LOOK, 0); menu_add(kind_name(K_CLOCK), C_OPEN + K_CLOCK, K_CLOCK, 0); menu_add(kind_name(K_ABOUT), C_OPEN + K_ABOUT, K_ABOUT, 0);
     menu_add(0, 0, -1, 0);
     menu_add("Перезавантажити", C_REBOOT, IC_POWER, 0);
     menu_place(BTN_X, gfx_h());
@@ -749,10 +795,41 @@ static void repaint(int x, int y, int kind) {        /* змінені діля�
     present(&box);
 }
 
+/* ================= зміна роздільної здатності ================= */
+static void screen_changed(void) {                   /* все, що залежить від розміру екрана */
+    int W = gfx_w(), H = gfx_h();
+    kfree(wall_px); wall_px = 0; wall_done = -1;     /* тло намалюється заново */
+    cur_box.w = 0; ndmg = 0; menu.kind = M_NONE;
+    drag = cap = rs_win = hot = -1;
+    uint32_t f = irq_save();
+    if (mx >= W) mx = W - 1;
+    if (my >= H) my = H - 1;
+    irq_restore(f);
+    for (int i = 0; i < MAXW; i++) {
+        struct win *w = &wins[i];
+        if (!w->used) continue;
+        if (w->maximized) { fit_rect(&w->rx, &w->ry, &w->rw, &w->rh); w->x = 0; w->y = 0; w->w = W; w->h = H - TASK_H; }
+        else fit_rect(&w->x, &w->y, &w->w, &w->h);
+    }
+    damage_all();
+}
+static void apply_resolution(int i) {
+    res_err = gfx_set_mode(gfx_modes[i].w, gfx_modes[i].h) != GFX_OK;
+    if (res_err) return;
+    res_pref = i;
+    look_save();
+    screen_changed();
+}
+
 /* ================= події ================= */
 static int inside(int px, int py, int x, int y, int w, int h) { return px >= x && px < x + w && py >= y && py < y + h; }
 
 static void notes_save(struct win *w) {
+    const struct fs_node *n = fs_get(fs_resolve(0, w->path));
+    if (n && n->size >= sizeof w->text) {                /* у вікно вмістився лише початок: запис обрізав би файл */
+        w->msg[0] = 0; scat(w->msg, "Файл завеликий для Блокнота");
+        return;
+    }
     int r = fs_write_path(0, w->path, w->text, (uint32_t)w->len, 0);
     w->msg[0] = 0;
     scat(w->msg, r == 0 ? "Збережено" : "Помилка збереження");
@@ -889,6 +966,7 @@ static void content_click(int id, int x, int y) {
     else if (w->kind == K_CALC) calc_press(x - cx, y - cy);
     else if (w->kind == K_PAINT) { cap = id; draw_press(x - cx, y - cy); }
     else if (w->kind == K_LOOK) look_click(x - cx, y - cy, cw);
+    else if (w->kind == K_CLOCK) clockui_press(x - cx, y - cy);
 }
 
 static void win_toggle_max(struct win *w) {
@@ -987,7 +1065,7 @@ static void context_menu(int x, int y) {
         static const uint8_t order[] = { K_BROWSER, K_FILES, K_NOTES, K_CALC, K_PAINT, K_TERM };
         for (int i = 0; i < 6; i++) menu_add(kind_name(order[i]), C_OPEN + order[i], order[i], 0);
         menu_add(0, 0, -1, 0);
-        menu_add("Вигляд: шрифт і шпалери", C_OPEN + K_LOOK, K_LOOK, 0); menu_add(kind_name(K_ABOUT), C_OPEN + K_ABOUT, K_ABOUT, 0);
+        menu_add("Вигляд: шрифт, шпалери, екран", C_OPEN + K_LOOK, K_LOOK, 0); menu_add(kind_name(K_CLOCK), C_OPEN + K_CLOCK, K_CLOCK, 0); menu_add(kind_name(K_ABOUT), C_OPEN + K_ABOUT, K_ABOUT, 0);
         menu_place(x, y);
         return;
     }
@@ -1036,6 +1114,7 @@ static void mouse_down(int x, int y) {
     if (y >= H - TASK_H) {
         if (x >= BTN_X && x < BTN_X + START_W) { start_menu(); return; }
         if (x >= W - NET_X - 8 && x < W - 166) { win_open(K_NET, 0); return; }
+        if (x >= W - 100) { win_open(K_CLOCK, 0); return; }          /* клік по годиннику */
         int i = task_at(x, y);
         if (i < 0) return;
         if (wins[i].minimized) { wins[i].minimized = 0; raise_win(i); }
@@ -1075,7 +1154,7 @@ static void browser_mouse(int x, int y, int down) {
 static void gui_task(void *arg) {
     (void)arg;
     int pmx = -1, pmy = -1, pb = 0, last_ua = -1;
-    uint32_t last_sec = 0xFFFFFFFFu, last_blink = 0xFFFFFFFFu, last_fs = fs_generation();
+    uint32_t last_time = 0, last_clock = clock_generation(), last_sec = 0xFFFFFFFFu, last_blink = 0xFFFFFFFFu, last_fs = fs_generation();
     gui_tid = task_current();
     ui_init();
     while (!gui_quit) {
@@ -1131,6 +1210,7 @@ static void gui_task(void *arg) {
         }
         int pressed = press;
         if (pressed) { press = 0; mouse_down(press_x, press_y); damage_all(); }    /* клік міг змінити що завгодно */
+        if (res_want >= 0) { apply_resolution(res_want); res_want = -1; x = mx; y = my; }
         if (!(b & 1) && ((pb & 1) || pressed)) { drag = -1; rs_win = -1; if (cap >= 0) draw_release(); cap = -1; browser_mouse(x, y, 0); }
         if (rpress) { rpress = 0; damage_menu(); if (drag < 0 && rs_win < 0 && cap < 0) { menu.kind = M_NONE; context_menu(rpress_x, rpress_y); } damage_all(); }
         pb = b;
@@ -1161,6 +1241,8 @@ static void gui_task(void *arg) {
             sys_autosync();                              /* раз на секунду: зміни від програм і термінала теж на диск */
             damage_taskbar(); damage_kind(K_ABOUT);
         }
+        uint32_t cs = clock_now_unix();              /* секунди годинника не збігаються з секундами таймера */
+        if (clock_generation() != last_clock || cs != last_time) { last_clock = clock_generation(); last_time = cs; damage_taskbar(); damage_kind(K_CLOCK); }
         if (blink != last_blink) {                       /* блимають текстові курсори; "Мережа" заодно оновлює адреси */
             int px, py;
             last_blink = blink;
@@ -1206,9 +1288,12 @@ int gui_start(const struct fbinfo *fb) {
     if (r != GFX_OK) return r;
     for (int i = 0; i < MAXW; i++) wins[i].used = 0;
     nz = 0; menu.kind = M_NONE; drag = cap = hot = -1; gui_quit = 0; gk_h = gk_t = 0;
+    res_want = -1; res_err = 0;
+    look_load();
+    if (res_pref >= 0) gfx_set_mode(gfx_modes[res_pref].w, gfx_modes[res_pref].h);      /* не вийшло - лишається типовий */
+    kfree(wall_px); wall_px = 0; wall_done = -1;
     mx = gfx_w() / 2; my = gfx_h() / 2; mbtn = 0; mwheel = 0; press = rpress = 0; mouse_cycle = 0;
     mouse_init();
-    look_load();
     rs_win = -1; gui_tid = -1;
     gui_active = 1;
     win_open(K_TERM, 0);

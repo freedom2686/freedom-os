@@ -1,7 +1,8 @@
-/* Freedom OS 1.7: нова стільниця, калькулятор, малювальник; 1.6: згладжені шрифти, SVG, WebP, cookies; 1.5: CSS, картинки і JavaScript у браузері; 1.4: HTTPS (TLS 1.2, X.509); 1.3: мережа (Ethernet, TCP/IP, прототип Wi-Fi) і браузер; 1.2: файли в GUI, захист /bin; 1.1: зміна розміру вікон; 1.0: стільниця (вікна, миша), кирилиця (UTF-8) і українська розкладка.
+/* Freedom OS 1.7: нова стільниця, калькулятор, Freedom Draw; 1.6: згладжені шрифти, SVG, WebP, cookies; 1.5: CSS, картинки і JavaScript у браузері; 1.4: HTTPS (TLS 1.2, X.509); 1.3: мережа (Ethernet, TCP/IP, прототип Wi-Fi) і браузер; 1.2: файли в GUI, захист /bin; 1.1: зміна розміру вікон; 1.0: стільниця (вікна, миша), кирилиця (UTF-8) і українська розкладка.
  * Увага: текстовий режим VGA знає лише CP437, тому весь вивід англійською. */
 #include <stdint.h>
 #include <stddef.h>
+#include "clock.h"
 #include "mem.h"
 #include "sched.h"
 #include "fs.h"
@@ -583,7 +584,9 @@ uintptr_t interrupt_handler(struct regs *r) {
 extern uint8_t kernel_end[];
 struct mbinfo {
     uint32_t flags, mem_lower, mem_upper;
-    uint32_t pad[19];                            /* поля 12..87, які нам не потрібні */
+    uint32_t pad[8];                             /* поля 12..43, які нам не потрібні */
+    uint32_t mmap_len, mmap_addr;                /* карта пам'яті (прапор 6) */
+    uint32_t pad2[9];
     uint32_t fb_addr_lo, fb_addr_hi, fb_pitch, fb_width, fb_height;
     uint8_t fb_bpp, fb_type;
 };
@@ -592,7 +595,9 @@ static int boot_fb_ok = 0;
 uint32_t sys_ram_kb = 0;
 #define MB 0x100000u
 static uintptr_t ram_top = 0;
-static uint32_t heap_size = 0;
+static uintptr_t heap_size = 0;
+#define HIGH_LIMIT ((uintptr_t)1 << 37)          /* 128 ГБ: далі - адреси для vmtest і простір програм користувача */
+struct mmap_entry { uint32_t size; uint64_t base, len; uint32_t type; } __attribute__((packed));
 static int paging_on = 0;
 
 static uintptr_t align_up(uintptr_t v) { return (v + FRAME_SIZE - 1) & ~(FRAME_SIZE - 1); }
@@ -605,6 +610,19 @@ static void mem_init(uint32_t magic, struct mbinfo *mbi) {
     uint32_t up = mbi->mem_upper;
     if (up > 3071 * 1024) up = 3071 * 1024;        /* ліміт 3 ГБ: вище йдуть MMIO пристроїв, а карти вміють DMA лише до 4 ГБ */
     ram_top = MB + (uintptr_t)up * 1024;
+    struct { uintptr_t a, b; } high[4]; int nh = 0;            /* пам'ять вище 4 ГБ: лише для купи */
+    if (mbi->flags & (1u << 6))
+        for (uintptr_t p = mbi->mmap_addr, e = p + mbi->mmap_len; p + sizeof(struct mmap_entry) <= e && nh < 4;) {
+            const struct mmap_entry *m = (const struct mmap_entry *)p;
+            uintptr_t a = m->base, b = m->base + m->len;
+            if (m->type == 1 && b > a && b > (uintptr_t)4096 * MB) {
+                if (a < (uintptr_t)4096 * MB) a = (uintptr_t)4096 * MB;
+                if (b > HIGH_LIMIT) b = HIGH_LIMIT;
+                a = (a + 2 * MB - 1) & ~(uintptr_t)(2 * MB - 1); b &= ~(uintptr_t)(2 * MB - 1);
+                if (b > a) { high[nh].a = a; high[nh++].b = b; }
+            }
+            p += m->size + 4;
+        }
     sys_ram_kb = (uint32_t)(ram_top / 1024);
     uint32_t frames = (uint32_t)(ram_top / FRAME_SIZE);
     uint8_t *bitmap = (uint8_t *)align_up((uintptr_t)kernel_end);
@@ -614,12 +632,21 @@ static void mem_init(uint32_t magic, struct mbinfo *mbi) {
     pmm_free_range(bm_end, ram_top);
     pmm_reserve_range((uintptr_t)mbi, (uintptr_t)mbi + FRAME_SIZE);
 
-    uintptr_t half = (pmm_free_count() * FRAME_SIZE / 2) & ~(FRAME_SIZE - 1);
-    heap_size = half > 512 * MB ? 512 * MB : (uint32_t)half;      /* браузер: картинки, дерево сторінки, купа JavaScript */
+    /* Майже все - купі (браузер: картинки, дерево сторінки, JavaScript); сторінкам лишаємо восьму частину, але не менше 8 МБ */
+    uintptr_t avail = pmm_free_count() * FRAME_SIZE, keep = avail / 8;
+    if (keep < 8 * MB) keep = 8 * MB;
+    if (keep > 64 * MB) keep = 64 * MB;
+    if (keep > avail / 2) keep = avail / 2;
+    heap_size = (avail - keep) & ~(FRAME_SIZE - 1);
     pmm_reserve_range(bm_end, bm_end + heap_size);
     heap_init((void *)bm_end, heap_size);
     paging_init(ram_top);
     paging_on = 1;
+    for (int i = 0; i < nh; i++) {
+        if (paging_map_big(high[i].a, high[i].b) || heap_add((void *)high[i].a, high[i].b - high[i].a)) continue;
+        heap_size += high[i].b - high[i].a;
+        sys_ram_kb += (uint32_t)((high[i].b - high[i].a) / 1024);
+    }
 }
 
 static uint32_t parse_uint(const char *s) {
@@ -641,10 +668,10 @@ static void cmd_mem(void) {
     putc('\n');
     puts("Frames  : free "); put_dec(pmm_free_count() * 4);
     puts(" KB (4 KB pages)\n");
-    puts("Heap    : "); put_dec(heap_size / 1024); puts(" KB total, ");
-    put_dec(h.used_bytes); puts(" B used, "); put_dec(h.free_bytes); puts(" B free\n");
-    puts("Blocks  : "); put_dec(h.blocks); puts(" ("); put_dec(h.free_blocks);
-    puts(" free), largest free "); put_dec(h.largest_free); puts(" B\n");
+    puts("Heap    : "); put_dec((uint32_t)(heap_size / 1024)); puts(" KB total, ");
+    put_dec((uint32_t)(h.used_bytes / 1024)); puts(" KB used, "); put_dec((uint32_t)(h.free_bytes / 1024)); puts(" KB free\n");
+    puts("Blocks  : "); put_dec((uint32_t)h.blocks); puts(" ("); put_dec((uint32_t)h.free_blocks);
+    puts(" free), largest free "); put_dec((uint32_t)(h.largest_free / 1024)); puts(" KB\n");
 }
 
 static void cmd_alloc(const char *arg) {
@@ -904,7 +931,8 @@ static void cmd_df(void) {
         if (n->type == FS_FILE) bytes += n->size;
     }
     puts("Nodes: "); put_dec(nn); puts("/"); put_dec(FS_MAX_NODES);
-    puts(" used, file data: "); put_dec(bytes); puts(" bytes\n");
+    puts(" used, file data: "); put_dec(bytes / 1024); puts(" KB\n");
+    if (persist_ready()) { puts("Disk : room for "); put_dec(persist_capacity() / 2048); puts(" MB of files, one file up to "); put_dec(FS_MAX_FILE >> 20); puts(" MB\n"); }
 }
 
 static int has_slash(const char *p) { for (; *p; p++) if (*p == '/') return 1; return 0; }
@@ -1032,6 +1060,7 @@ static void cmd_disk(void) {
         return;
     }
     puts("Disk   : "); puts(ata_model()); puts(", "); put_dec(ata_sectors() / 2048); puts(" MB\n");
+    puts("Mode   : "); puts(ata_dma() ? "DMA\n" : "PIO (slow)\n");
     if (persist_ready()) { puts("Storage: Freedom OS volume, version "); put_dec(persist_seq()); puts(", autosave ON\n"); }
     else puts("Storage: not formatted, files stay in RAM. 'format yes' erases the disk and enables saving.\n");
 }
@@ -1246,6 +1275,40 @@ static void reboot(void) {
     outb(0x64, 0xFE);
 }
 
+static void timesync_task(void *arg) {
+    (void)arg;
+    for (;;) { clock_poll(); task_sleep(TIMER_HZ); }
+}
+static void put2(int v) { if (v < 10) putc('0'); put_dec((uint32_t)v); }
+static void cmd_date(const char *arg) {
+    if (!kstrcmp(arg, "sync")) {
+        puts("Asking an NTP server...\n");
+        int r = clock_sync();
+        if (r) { puts("Sync failed: "); puts(net_strerror(r)); putc('\n'); return; }
+    } else if (!kstrcmp(arg, "rtc")) {
+        if (clock_from_rtc()) { puts("RTC gives no valid date\n"); return; }
+    } else if (*arg) { puts("Usage: date [sync|rtc]\n"); return; }
+    struct civil c;
+    civil_from_unix(clock_local(), &c);
+    put_dec((uint32_t)c.year); putc('-'); put2(c.mon); putc('-'); put2(c.day); putc(' ');
+    put2(c.hour); putc(':'); put2(c.min); putc(':'); put2(c.sec);
+    int off = zone_offset(clock_zone(), clock_now_unix()), a = off < 0 ? -off : off;
+    puts(" UTC"); putc(off < 0 ? '-' : '+'); put_dec((uint32_t)(a / 60)); putc(':'); put2(a % 60);
+    puts("  "); puts(zones[clock_zone()].id);
+    puts(clock_source() == CS_NTP ? "  (NTP)\n" : clock_source() == CS_RTC ? "  (RTC)\n" : "  (unknown)\n");
+}
+static void cmd_tz(const char *arg) {
+    if (*arg) {
+        int z = -1;
+        for (int i = 0; i < ZONES; i++) if (!kstrcmp(arg, zones[i].id)) z = i;
+        if (z < 0) { puts("Unknown time zone (run tz for the list)\n"); return; }
+        clock_set_zone(z);
+        cmd_date("");
+        return;
+    }
+    for (int i = 0; i < ZONES; i++) { puts(i == clock_zone() ? "* " : "  "); puts(zones[i].id); putc('\n'); }
+}
+
 /* для меню стільниці: зберегти файли і перезавантажити */
 void sys_reboot(void) { autosync_wait(); reboot(); }
 
@@ -1265,6 +1328,8 @@ static void run(const char *cmd) {
              "  ps, kill <id>  list / stop tasks and processes\n"
              "  run <prog> [args] [&]   run a user-mode program\n"
              "  <prog> [args]  programs from /bin run by name (help prog)\n"
+             "  date [sync|rtc]  time; sync with NTP or reread RTC\n"
+             "  tz [zone]      list or choose the time zone\n"
              "  gui            start the graphical desktop (mouse, Ukrainian input)\n"
              "  crash          trigger a kernel exception (test)\n");
     } else if (!kstrcmp(cmd, "help prog")) {
@@ -1283,7 +1348,7 @@ static void run(const char *cmd) {
              "  net static <ip> <mask> <gateway> <dns>\n"
              "  ping <host>    dns <host>\n"
              "  web <url>      show a web page as text (http:// or https://)\n"
-             "  get <url> <file>   download a file (up to 256 KB)\n"
+             "  get <url> <file>   download a file (up to 16 MB)\n"
              "  wifi           Wi-Fi state; scan, connect <name> [password], disconnect\n"
              "  wifi sim       simulated access point (there are no real Wi-Fi drivers yet)\n"
              "  lspci          list PCI devices\n"
@@ -1373,6 +1438,10 @@ static void run(const char *cmd) {
                 (c >= 'a' && c <= 'f') ? c - 'a' + 10 :
                 (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1;
         if (v < 0) puts("Usage: color <0-F>\n"); else color = (uint8_t)v;
+    } else if (!kstrcmp(word, "date")) {
+        cmd_date(arg);
+    } else if (!kstrcmp(word, "tz")) {
+        cmd_tz(arg);
     } else if (!kstrcmp(cmd, "uptime")) {
         uint32_t t = ticks;
         puts("Uptime: "); put_dec(t / TIMER_HZ); puts(" s ("); put_dec(t); puts(" ticks)\n");
@@ -1438,7 +1507,9 @@ void kernel_main(uint32_t magic, struct mbinfo *mbi) {
     __asm__ volatile("sti");
     puts("Freedom OS 1.7 booted. Type help.\n\n");
     storage_init();
+    clock_init();                                /* після диска: там лежить вибраний пояс */
     net_init();
+    task_create("timesync", timesync_task, 0);
     if (net_if(IF_ETH)) { puts("Network: "); puts(net_if(IF_ETH)->model); puts(" (see help net)\n\n"); }
     if (boot_fb_ok) cmd_gui();                   /* графічний режим від GRUB: стільниця одразу */
     char buf[128];

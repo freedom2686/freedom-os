@@ -12,7 +12,7 @@
 #include "http.h"
 #include "net.h"
 #include "tls.h"
-#include "rtc.h"
+#include "clock.h"
 #include "klib.h"
 #include "mem.h"
 #include "sched.h"
@@ -148,7 +148,7 @@ static char plog[8192];                                 /* журнал скри
 
 static int h_stop(void *u) { (void)u; return gen != req_gen || sched_now() - t0 > SCRIPT_TICKS; }
 static uint32_t h_ms(void *u) { (void)u; return sched_now() * 10; }
-static uint32_t h_unix(void *u) { (void)u; return rtc_now_unix(); }
+static uint32_t h_unix(void *u) { (void)u; return clock_now_unix(); }
 static int h_scroll(void *u) { (void)u; return cur_scroll; }
 static void h_log(void *u, int lv, const char *s) {
     (void)u;
@@ -166,13 +166,15 @@ static void h_log(void *u, int lv, const char *s) {
 static void h_cookie(void *u, const char *url, const char *set, char *o, uint32_t max) {
     struct url *a = kmalloc(sizeof *a);
     (void)u;
-    if (a && !url_parse(url, a)) { if (set) cookie_set(a, set, (uint32_t)strlen(set), 1, rtc_now_unix()); else cookie_get(a, 1, rtc_now_unix(), o, max); }
+    if (a && !url_parse(url, a)) { if (set) cookie_set(a, set, (uint32_t)strlen(set), 1, clock_now_unix()); else cookie_get(a, 1, clock_now_unix(), o, max); }
     kfree(a);
 }
 static int h_get(void *u, const char *url, const char *post, struct http_resp *r) {
     (void)u;
     if (gen != req_gen || halt) return NET_EABORT;
+    prog.cors = web_cors(web);
     int e = http_request(url, post, web_url(web), r, &prog);
+    prog.cors = 0;
     t0 = sched_now();                                   /* час мережі скрипту не рахуємо */
     return e;
 }
@@ -269,7 +271,7 @@ static void commands(void) {                            /* передати ві
 static void loader(void *arg) {
     static char url[URL_MAX], page[URL_MAX];
     int more = 0, wait = -1;
-    uint32_t drawn = 0, next = 0, cost = 0;            /* cost - скільки тривала остання розкладка */
+    uint32_t drawn = 0, next = 0, opened = 0, cost = 0;      /* cost - скільки тривала остання розкладка */
     (void)arg;
     gen = done_gen;
     for (;;) {
@@ -286,7 +288,7 @@ static void loader(void *arg) {
             f = irq_save(); ev_r = ev_w; page_edit = 0; ask = 0; irq_restore(f);
             if (gen != req_gen) continue;
             if (!web) { publish(0, 1, url); busy = 0; continue; }
-            more = busy = 1; wait = 0; drawn = 0; next = sched_now();
+            more = busy = 1; wait = 0; drawn = 0; next = opened = sched_now();
         }
         if (!web) { task_sleep(5); continue; }
         web_resize(web, want_w, want_h);
@@ -299,7 +301,8 @@ static void loader(void *arg) {
         if (more) { wait = 0; next = sched_now(); }     /* скрипт міг завести таймер, коротший за той, якого чекаємо */
         busy = more;
         /* Поки сторінка вантажиться, показуємо проміжний стан не частіше ніж 4 рази на секунду, далі - одразу */
-        if (gen == req_gen && (!more || sched_now() - drawn > 25 + cost * 4)) {
+        int bare = !drawn && more && !web_styled(web) && sched_now() - opened < 400;      /* без стилів не показуємо, але й не чекаємо їх понад 4 с */
+        if (gen == req_gen && !bare && (!more || sched_now() - drawn > 25 + cost * 4)) {
             uint32_t r0 = sched_now();
             struct view *v = web_render(web);
             cost = sched_now() - r0;
@@ -390,6 +393,10 @@ int browser_open(void) {
     if (task_id < 0 || !ks_eq(t->name, "browser") || t->state == T_ZOMBIE || t->state == T_UNUSED) {
         done_gen = req_gen;
         web = 0;                                        /* якщо задачу вбили командою kill, її пам'ять уже не повернути */
+        struct heap_stats h;
+        heap_get_stats(&h);
+        web_memory = (h.used_bytes + h.free_bytes) / 4 * 3;       /* решта купи - стільниці, файлам і завантаженням */
+        if (web_memory > (size_t)2400 << 20) web_memory = (size_t)2400 << 20;
         task_id = task_create_big("browser", loader, 0, STACK);
         if (task_id < 0) return -1;
     }
@@ -568,7 +575,7 @@ static int link_at(int x, int y) {                     /* координати �
     for (uint32_t i = view->n; i--;) {
         const struct ditem *q = &view->it[i];
         if (x < q->x || x >= q->x + q->w || y < q->y || y >= q->y + q->h || x < q->cx0 || x >= q->cx1 || y < q->cy0 || y >= q->cy1) continue;
-        if (q->kind == IT_SHADOW || !q->alpha) continue;
+        if (q->kind == IT_SHADOW || !q->alpha || q->nohit) continue;
         if (q->link >= 0) return q->link;
         if (q->kind != IT_BOX || q->bg >> 24) return -1;       /* непрозоре закриває те, що під ним */
     }

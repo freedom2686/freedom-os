@@ -60,7 +60,7 @@ static void urls(void) {
 
 static int keep;
 uint32_t sched_now(void) { return 5; }
-uint32_t rtc_now_unix(void) { return 1798588800; }                 /* 2026-12-30 */
+uint32_t clock_now_unix(void) { return 1798588800; }                 /* 2026-12-30 */
 static int get(const char *url, struct http_resp *r) { struct http_progress p = { 0, 0, 0, keep, 0 }; cur = -1; return http_get(url, r, &p); }
 static void http(void) {
     struct http_resp r;
@@ -103,8 +103,8 @@ static void http(void) {
     printf("http ok\n");
 }
 
-static const char *jar(const char *url, int script) { static char o[9000]; struct url u; CHECK(!url_parse(url, &u)); cookie_get(&u, script, rtc_now_unix(), o, sizeof o); return o; }
-static void put(const char *url, const char *v, int script) { struct url u; CHECK(!url_parse(url, &u)); cookie_set(&u, v, (uint32_t)strlen(v), script, rtc_now_unix()); }
+static const char *jar(const char *url, int script) { static char o[9000]; struct url u; CHECK(!url_parse(url, &u)); cookie_get(&u, script, clock_now_unix(), o, sizeof o); return o; }
+static void put(const char *url, const char *v, int script) { struct url u; CHECK(!url_parse(url, &u)); cookie_set(&u, v, (uint32_t)strlen(v), script, clock_now_unix()); }
 static void cookies(void) {
     put("https://www.shop.com.ua/a/b", "id=1; Path=/; Secure; HttpOnly", 0); put("https://www.shop.com.ua/a/b", "t = x y ", 0); put("https://www.shop.com.ua/", "all=2; domain=.shop.com.ua", 0);
     CHECK(!strcmp(jar("https://www.shop.com.ua/a/c", 0), "all=2; t=x y; id=1")); CHECK(!strcmp(jar("https://www.shop.com.ua/", 0), "all=2; id=1")); CHECK(!strcmp(jar("https://m.shop.com.ua/", 0), "all=2")); CHECK(!strcmp(jar("https://www.shop.com.ua/", 1), "all=2"));
@@ -122,7 +122,9 @@ static void cookies(void) {
     CHECK(!http_request("http://my.site/login", "application/x-www-form-urlencoded\na=1&b=2", "http://my.site/form?x", &r, &p) && r.len == 2); http_free(&r);
     CHECK(strstr(asked, "GET /in ") == asked && strstr(asked, "\r\nCookie: k=v; s=42\r\n") && !strstr(asked, "a=1"));
     cur = -1; nresp = 1; resp[0] = "HTTP/1.1 200 OK\r\nSet-Cookie: spy=1\r\nContent-Length: 0\r\n\r\n";
-    CHECK(!http_request("http://my.site/p", "text/plain\nbody\nline", "http://my.site/form?x", &r, &p)); http_free(&r); CHECK(strstr(asked, "POST /p ") == asked && strstr(asked, "Content-Type: text/plain\r\nContent-Length: 9\r\nOrigin: http://my.site\r\n") && strstr(asked, "\r\n\r\nbody\nline"));
+    p.cors = 1; CHECK(!http_request("http://my.site/get", 0, "https://page.site/a/b?c", &r, &p)); http_free(&r); CHECK(strstr(asked, "GET /get ") == asked && strstr(asked, "\r\nOrigin: https://page.site\r\n"));
+    cur = -1; p.cors = 0; CHECK(!http_request("http://my.site/get", 0, "https://page.site/a", &r, &p)); http_free(&r); CHECK(!strstr(asked, "Origin"));
+    cur = -1; CHECK(!http_request("http://my.site/p", "text/plain\nbody\nline", "http://my.site/form?x", &r, &p)); http_free(&r); CHECK(strstr(asked, "POST /p ") == asked && strstr(asked, "Content-Type: text/plain\r\nContent-Length: 9\r\nOrigin: http://my.site\r\n") && strstr(asked, "\r\n\r\nbody\nline"));
     cur = -1; CHECK(!http_request("http://my.site/p", 0, "http://evil.com/", &r, &p)); http_free(&r); CHECK(!strstr(asked, "Cookie:"));
     int c = cookie_count(); cur = -1; CHECK(!http_request("http://ads.net/", 0, "http://my.site/", &r, &p)); http_free(&r); CHECK(cookie_count() == c);
     for (int i = 0; i < 20000; i++) { char v[60]; int n = rand() % 59; for (int k = 0; k < n; k++) v[k] = "a=; ,domainpthexrsmg-0123:./\"D"[rand() % 31]; v[n] = 0; put("http://f.uz.ua/x/y?z", v, rand() % 2); }

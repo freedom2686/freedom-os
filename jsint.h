@@ -25,7 +25,7 @@ struct jstr {
 enum { P_ENUM = 1, P_WRITE = 2, P_CONF = 4, P_ACC = 8, P_ALL = 7 };
 struct prop { struct jstr *k; jv v; uint8_t fl; };        /* P_ACC: v - масив [get, set] */
 
-enum { C_OBJ, C_ARR, C_FUNC, C_NATIVE, C_BOUND, C_ERROR, C_REGEX, C_MAP, C_BOX, C_NODE, C_GEN };
+enum { C_OBJ, C_ARR, C_FUNC, C_NATIVE, C_BOUND, C_ERROR, C_REGEX, C_MAP, C_BOX, C_NODE, C_GEN, C_PROXY };
 enum { O_NOEXT = 1, O_FROZEN = 2, O_SET = 4, O_CTOR = 8, O_DERIVED = 16 };
 struct jobj;
 typedef jv (*jnative)(struct js *j, jv self, int argc, jv *argv, int magic);
@@ -40,7 +40,7 @@ struct jobj {
         struct { jv *v; uint32_t n, cap; } a;
         struct { struct fn *fn; struct env *env; jv self; struct jobj *home; } f;
         struct { jnative fn; int magic; } n;
-        struct { jv fn, self; struct jobj *args; } b;     /* bind */
+        struct { jv fn, self; struct jobj *args; } b;     /* bind; у Proxy fn - ціль, self - обробник (не об'єкт - відкликано) */
         struct { struct ment *e; uint32_t n, cap, live; uint32_t *h; uint32_t nh; } m;
         struct { struct rx *rx; struct jstr *src, *flags; } r;
         jv box;                                           /* обгорнутий примітив */
@@ -121,7 +121,8 @@ static inline int is_str(jv v) { return v.t == V_STR; }
 static inline int is_num(jv v) { return v.t == V_NUM; }
 static inline int is_nullish(jv v) { return v.t <= V_NULL || v.t == V_HOLE; }
 static inline int is_cls(jv v, int c) { return v.t == V_OBJ && v.v.o->g.cls == c; }
-static inline int callable(jv v) { return v.t == V_OBJ && v.v.o->g.cls >= C_FUNC && v.v.o->g.cls <= C_BOUND; }
+static inline int callable(jv v) { while (is_cls(v, C_PROXY)) v = v.v.o->u.b.fn; return v.t == V_OBJ && v.v.o->g.cls >= C_FUNC && v.v.o->g.cls <= C_BOUND; }
+static inline int is_arr(jv v) { while (is_cls(v, C_PROXY)) v = v.v.o->u.b.fn; return is_cls(v, C_ARR); }      /* Array.isArray: крізь Proxy */
 
 /* js.c */
 void *gc_alloc(struct js *j, int kind, size_t n);
@@ -138,6 +139,10 @@ void arr_push(struct js *j, struct jobj *a, jv v);
 struct prop *prop_find(struct jobj *o, struct jstr *k);
 void prop_def(struct js *j, struct jobj *o, struct jstr *k, jv v, int fl);
 int  prop_del(struct js *j, struct jobj *o, struct jstr *k);
+int  del_key(struct js *j, struct jobj *o, struct jstr *k);      /* оператор delete: також елементи масиву і Proxy */
+jv   px_trap(struct js *j, struct jobj *o, const char *name);      /* пастка обробника Proxy або UNDEF */
+struct jobj *proto_get(struct js *j, struct jobj *o);
+jv   get_on(struct js *j, struct jobj *o, struct jstr *k, jv self);      /* Reflect.get з окремим отримувачем */
 void acc_def(struct js *j, struct jobj *o, struct jstr *k, jv get, jv set, int fl);
 jv   get_k(struct js *j, jv o, struct jstr *k);
 void set_k(struct js *j, jv o, struct jstr *k, jv v);
@@ -173,6 +178,8 @@ struct fn *js_parse(struct js *j, const char *s, uint32_t n, int body_of);      
 uint32_t js_utf8(char *o, uint32_t cp);
 /* jslib.c, jsdom.c */
 void lib_init(struct js *j);
+enum { K_KEYS, K_NAMES, K_SYMS };
+struct jobj *own_keys(struct js *j, jv v, int which);
 void dom_init_js(struct js *j);
 jv   make_regex(struct js *j, struct jstr *src, struct jstr *flags);
 jv   node_wrap(struct js *j, struct node *n);

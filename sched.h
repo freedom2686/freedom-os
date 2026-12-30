@@ -12,7 +12,7 @@ struct regs {
     uint64_t rip, cs, rflags, rsp, ss;
 };
 
-#define MAX_TASKS  11         /* задача 0 = шелл, 1..10 = робочі (net, gui, autosave, browser і програми) */
+#define MAX_TASKS  12         /* задача 0 = шелл, 1..11 = робочі (net, timesync, gui, autosave, browser і програми) */
 #define STACK_SIZE 16384
 enum { T_UNUSED = 0, T_READY, T_SLEEPING, T_ZOMBIE, T_NEW, T_WAITKEY };
 

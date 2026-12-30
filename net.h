@@ -44,6 +44,8 @@ void net_wire_promisc(int on);
 
 /* Блокуючі виклики для задач ядра. abort (може бути 0) - прапорець скасування. */
 int  net_resolve(const char *host, uint32_t *ip, volatile int *abort);
+/* один датаграмний запит і відповідь на нього (NTP): довжина відповіді або помилка */
+int  net_udp_query(uint32_t ip, uint16_t port, const void *req, uint32_t n, void *resp, uint32_t max, uint32_t timeout);
 int  net_ping(uint32_t ip, uint32_t *ms, volatile int *abort);
 int  tcp_open(uint32_t ip, uint16_t port, volatile int *abort);           /* номер з'єднання або помилка */
 int  tcp_send(int c, const void *data, uint32_t len);

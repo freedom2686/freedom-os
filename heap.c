@@ -1,23 +1,33 @@
-/* Купа ядра: зв'язаний список блоків, first-fit, поділ і злиття вільних. */
+/* Купа ядра: зв'язаний список блоків, first-fit, поділ і злиття вільних.
+ * Ділянок може бути кілька (нижче і вище 4 ГБ): список спільний, але блоки зливаються лише всередині ділянки. */
 #include "mem.h"
 
 struct block {
-    uint32_t size, free;
+    size_t size, free;
     struct block *next, *prev;
 };
 #define HDR ((uint32_t)((sizeof(struct block) + 15) & ~(size_t)15))
 
 static struct block *head;
-static uint8_t *hstart, *hend;
+#define REGIONS 8
+static struct { uint8_t *start, *end; } reg[REGIONS];
+static int nreg;
 
-void heap_init(void *start, uint32_t size) {
-    hstart = start; hend = hstart + size;
-    head = (struct block *)start;
-    head->size = size - HDR; head->free = 1;
-    head->next = head->prev = 0;
+void heap_init(void *start, size_t size) { head = 0; nreg = 0; heap_add(start, size); }
+int heap_add(void *start, size_t size) {             /* нова ділянка йде в кінець: молодша пам'ять (придатна для DMA) роздається першою */
+    size &= ~(size_t)15;
+    if (nreg == REGIONS || size < 2 * HDR) return -1;
+    struct block *b = start, *last = head;
+    while (last && last->next) last = last->next;
+    b->size = size - HDR; b->free = 1; b->next = 0; b->prev = last;
+    if (last) last->next = b; else head = b;
+    reg[nreg].start = start; reg[nreg++].end = (uint8_t *)start + size;
+    return 0;
 }
+static int adjacent(const struct block *a, const struct block *b) { return (const uint8_t *)a + HDR + a->size == (const uint8_t *)b; }
 
 static void *kmalloc_nolock(uint32_t n) {
+    if (n > 0xFFFFFFF0u) return 0;
     n = (n + 15) & ~15u;
     if (n == 0) n = 16;
     for (struct block *b = head; b; b = b->next) {
@@ -39,16 +49,18 @@ static void *kmalloc_nolock(uint32_t n) {
 static void kfree_nolock(void *p) {
     if (!p) return;
     uint8_t *bp = (uint8_t *)p;
-    if (bp < hstart + HDR || bp >= hend) return;     /* не наш вказівник */
+    int ours = 0;
+    for (int i = 0; i < nreg; i++) if (bp >= reg[i].start + HDR && bp < reg[i].end) ours = 1;
+    if (!ours) return;                               /* не наш вказівник */
     struct block *b = (struct block *)(bp - HDR);
     if (b->free) return;                             /* подвійне звільнення */
     b->free = 1;
-    if (b->next && b->next->free) {                  /* злити з наступним */
+    if (b->next && b->next->free && adjacent(b, b->next)) {             /* злити з наступним */
         b->size += HDR + b->next->size;
         b->next = b->next->next;
         if (b->next) b->next->prev = b;
     }
-    if (b->prev && b->prev->free) {                  /* злити з попереднім */
+    if (b->prev && b->prev->free && adjacent(b->prev, b)) {             /* злити з попереднім */
         struct block *pv = b->prev;
         pv->size += HDR + b->size;
         pv->next = b->next;

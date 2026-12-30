@@ -2,10 +2,10 @@
 #define FS_H
 #include <stdint.h>
 
-#define FS_MAX_NODES 64
+#define FS_MAX_NODES 1024
 #define FS_NAME_MAX  27
 #define FS_PATH_MAX  128
-#define FS_MAX_FILE  262144u             /* малюнок PNG має вміститись */
+#define FS_MAX_FILE  (64u << 20)
 #define FS_FILE 1
 #define FS_DIR  2
 

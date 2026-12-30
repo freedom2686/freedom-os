@@ -80,9 +80,10 @@ G.FinalizationRegistry = class FinalizationRegistry { register() {} unregister()
 const syms = new Map();
 def(Symbol, { for(k) { k = String(k); if (!syms.has(k)) syms.set(k, Symbol(k)); return syms.get(k); }, keyFor(s) { for (const [k, v] of syms) if (v === s) return k; } });
 G.Reflect = {
-    get: (o, k) => o[k], set: (o, k, v) => { o[k] = v; return true; }, has: (o, k) => k in o, ownKeys: o => [...Object.getOwnPropertyNames(o), ...Object.getOwnPropertySymbols(o)],
+    get: (...a) => $.rget(...a), set: (...a) => $.rset(...a), has: (o, k) => k in o, ownKeys: o => [...Object.getOwnPropertyNames(o), ...Object.getOwnPropertySymbols(o)],
     apply: (f, t, a) => f.apply(t, a), construct: (f, a, n) => $.construct(f, a, n || f), getPrototypeOf: Object.getPrototypeOf, setPrototypeOf(o, p) { Object.setPrototypeOf(o, p); return true; },
-    defineProperty(o, k, d) { try { Object.defineProperty(o, k, d); return true; } catch (e) { return false; } }, deleteProperty(o, k) { return delete o[k]; }, getOwnPropertyDescriptor: Object.getOwnPropertyDescriptor,
+    defineProperty(o, k, d) { try { Object.defineProperty(o, k, d); return true; } catch (e) { return false; } }, deleteProperty: (o, k) => $.rdel(o, k), getOwnPropertyDescriptor: Object.getOwnPropertyDescriptor,
+    isExtensible: Object.isExtensible, preventExtensions(o) { Object.preventExtensions(o); return true; },
 };
 
 // ---------- рядки ----------
@@ -145,8 +146,9 @@ def(String.prototype, {
     normalize() { return String(this); }, isWellFormed() { return true; }, toWellFormed() { return String(this); },
 });
 def(String, { raw(t, ...v) { return t.raw.map((s, i) => s + (i < v.length && i < t.raw.length - 1 ? v[i] : '')).join(''); } });
+const flags0 = Object.getOwnPropertyDescriptor(RegExp.prototype, 'flags').get;      // сторінка може підмінити flags своїм, який спитає global
 for (const [n, f] of [['global', 'g'], ['ignoreCase', 'i'], ['multiline', 'm'], ['sticky', 'y'], ['unicode', 'u'], ['dotAll', 's']])
-    Object.defineProperty(RegExp.prototype, n, { get() { return (this.flags || '').includes(f); }, configurable: true });
+    Object.defineProperty(RegExp.prototype, n, { get() { return flags0.call(this).includes(f); }, configurable: true });
 const group = n => { let [a, b] = String(n).split('.'), s = ''; const neg = a[0] === '-'; if (neg) a = a.slice(1); while (a.length > 3) { s = ',' + a.slice(-3) + s; a = a.slice(0, -3); } return (neg ? '-' : '') + a + s + (b ? '.' + b : ''); };
 const fmtNum = (n, o = {}) => {
     if (!isFinite(n)) return String(n);
@@ -303,18 +305,45 @@ G.Intl = {
 };
 
 // ---------- двійкові масиви: звичайні масиви з приведенням ----------
-class ArrayBuffer { constructor(n) { this.byteLength = n; this[D] = new Array(n).fill(0); } }
+// Масив живе окремо від буфера: buffer - знімок його байтів, а запис через DataView повертається в усі масиви цього буфера
+const pull = b => { const m = b[D]; for (const v of m.v) { const q = $.bytes(v.a, v.k); if (!v.o && (q.length >= m.b.length || !m.b.length)) m.b = q; else for (let i = 0; i < q.length; i++) m.b[v.o + i] = q[i]; } return m; };
+class ArrayBuffer {
+    constructor(n = 0) { def(this, { [D]: { b: new Array(n).fill(0), v: [] } }); }
+    get byteLength() { return pull(this).b.length; } slice(a, e) { const r = new ArrayBuffer(0); r[D].b = pull(this).b.slice(a, e); return r; } static isView(x) { return x instanceof DataView || !!x && x[BF] !== undefined; }
+}
+const BF = Symbol('view'), KINDS = [['Int8Array', 1], ['Uint8Array', 1], ['Uint8ClampedArray', 1], ['Int16Array', 2], ['Uint16Array', 2], ['Int32Array', 4], ['Uint32Array', 4], ['Float32Array', 4], ['Float64Array', 8]];
 G.ArrayBuffer = ArrayBuffer;
-for (const [n, size] of [['Int8Array', 1], ['Uint8Array', 1], ['Uint8ClampedArray', 1], ['Int16Array', 2], ['Uint16Array', 2], ['Int32Array', 4], ['Uint32Array', 4], ['Float32Array', 4], ['Float64Array', 8]]) {
+KINDS.forEach(([n, size], k) => {
     const C = class extends Array {
-        constructor(a = 0) { super(); if (typeof a === 'number') { this.length = a; this.fill(0); } else if (a instanceof ArrayBuffer) { this.length = a.byteLength / size; this.fill(0); } else for (const x of Array.from(a)) this.push(x); }
+        constructor(a = 0, off = 0, len) {
+            super(); def(this, { [BF]: null, byteOffset: off });
+            if (typeof a === 'number') { this.length = a; this.fill(0); return; }
+            const buf = a instanceof ArrayBuffer, v = buf ? $.nums(pull(a).b, off, len === undefined ? Math.floor((a[D].b.length - off) / size) : len, k) : a[BF] === undefined || a.constructor !== C ? $.nums($.bytes(Array.from(a), k), 0, -1, k) : a;
+            this.length = v.length; for (let i = 0; i < v.length; i++) this[i] = v[i];
+            if (buf) { def(this, { [BF]: a }); a[D].v.push({ a: this, o: off, k, size }); }
+        }
         set(a, o = 0) { Array.from(a).forEach((x, i) => { this[o + i] = x; }); }
         subarray(a, b) { return new C(this.slice(a, b)); }
         get byteLength() { return this.length * size; }
-        static from(a, f) { return new C(Array.from(a, f)); }
+        get buffer() { if (!this[BF]) { const b = new ArrayBuffer(0); b[D].v.push({ a: this, o: 0, k, size }); def(this, { [BF]: b }); } pull(this[BF]); return this[BF]; }
+        static from(a, f) { return new C(Array.from(a, f)); } static of(...a) { return new C(a); }
     };
-    C.BYTES_PER_ELEMENT = size; Object.defineProperty(C, 'name', { value: n }); G[n] = C;
-}
+    C.BYTES_PER_ELEMENT = C.prototype.BYTES_PER_ELEMENT = size; Object.defineProperty(C, 'name', { value: n }); G[n] = C;
+});
+class DataView { constructor(b, o = 0, n) { def(this, { [D]: b }); this.buffer = b; this.byteOffset = o; this.byteLength = n === undefined ? b.byteLength - o : n; } }
+KINDS.forEach(([n, size], k) => {
+    if (k === 2) return;
+    const nm = n.replace('Array', ''), at = (v, o) => { o = Number(o) || 0; if (o < 0 || o + size > v.byteLength) throw new RangeError('Offset is outside the bounds of the DataView'); return v.byteOffset + o; };
+    def(DataView.prototype, {
+        ['get' + nm](o, le) { const p = at(this, o), b = pull(this[D]).b.slice(p, p + size); return $.nums(le ? b : b.reverse(), 0, 1, k)[0]; },
+        ['set' + nm](o, x, le) {
+            const p = at(this, o), m = pull(this[D]), b = $.bytes([x], k); if (!le) b.reverse();
+            for (let i = 0; i < size; i++) m.b[p + i] = b[i];
+            for (const v of m.v) for (let i = Math.max(0, Math.floor((p - v.o) / v.size)); i < v.a.length && v.o + i * v.size < p + size; i++) v.a[i] = $.nums(m.b, v.o + i * v.size, 1, v.k)[0];
+        },
+    });
+});
+G.DataView = DataView;
 const utf8 = s => { const e = encodeURIComponent(s), r = []; for (let i = 0; i < e.length; i++) if (e[i] === '%') { r.push(parseInt(e.substr(i + 1, 2), 16)); i += 2; } else r.push(e.charCodeAt(i)); return r; };
 const unutf8 = a => { try { return decodeURIComponent(Array.from(a, b => '%' + b.toString(16).padStart(2, '0')).join('')); } catch (e) { return String.fromCharCode(...a); } };
 G.TextEncoder = class TextEncoder { encode(s = '') { return new Uint8Array(utf8(s)); } };
@@ -324,7 +353,8 @@ G.btoa = s => { s = String(s); let r = ''; for (let i = 0; i < s.length; i += 3)
 G.atob = s => { s = String(s).replace(/[\s=]+/g, ''); let r = '', n = 0, b = 0; for (const c of s) { const v = B64.indexOf(c); if (v < 0) throw new Error('The string to be decoded is not correctly encoded'); n = n << 6 | v; b += 6; if (b >= 8) { b -= 8; r += String.fromCharCode(n >> b & 255); n &= (1 << b) - 1; } } return r; };
 G.crypto = { getRandomValues(a) { for (let i = 0; i < a.length; i++) a[i] = Math.floor(Math.random() * 256); return a; }, randomUUID() { return 'xxxxxxxx-xxxx-4xxx-8xxx-xxxxxxxxxxxx'.replace(/x/g, () => Math.floor(Math.random() * 16).toString(16)); } };
 G.structuredClone = v => { const seen = new Map(), go = x => { if (!isObj(x)) return x; if (seen.has(x)) return seen.get(x); let r; if (Array.isArray(x)) { r = []; seen.set(x, r); x.forEach(y => r.push(go(y))); } else if (x instanceof Date) r = new Date(+x); else if (x instanceof Map) r = new Map([...x].map(go)); else if (x instanceof Set) r = new Set([...x].map(go)); else { r = {}; seen.set(x, r); for (const k of Object.keys(x)) r[k] = go(x[k]); } return r; }; return go(v); };
-G.Proxy = function () { throw new TypeError('Proxy is not supported'); };
+G.Proxy = function Proxy(t, h) { if (!new.target) throw new TypeError("Constructor Proxy requires 'new'"); return $.proxy(t, h); };
+G.Proxy.revocable = (t, h) => { const proxy = $.proxy(t, h); return { proxy, revoke() { $.revoke(proxy); } }; };
 
 // ---------- console ----------
 const show = (x, d = 0) => {
@@ -382,6 +412,9 @@ sub('PointerEvent', MouseEvent, { pointerId: 1, pointerType: 'mouse' }); sub('Wh
 const KeyboardEvent = sub('KeyboardEvent', UIEvent, { key: '', code: '', keyCode: 0, which: 0, charCode: 0, repeat: false, ...keys });
 const InputEvent = sub('InputEvent', UIEvent, { data: null, inputType: 'insertText' });
 sub('CustomEvent', Event, { detail: null }); sub('FocusEvent', UIEvent, { relatedTarget: null }); sub('MessageEvent', Event, { data: null, origin: '' }); sub('ErrorEvent', Event, { message: '', error: null }); sub('ProgressEvent', Event, { loaded: 0, total: 0 }); sub('SubmitEvent', Event, { submitter: null });
+for (const n of ['PopState', 'HashChange', 'Storage', 'PageTransition', 'BeforeUnload', 'PromiseRejection', 'Animation', 'Transition', 'MediaQueryList', 'Clipboard', 'Composition', 'Drag'])
+    sub(n + 'Event', n === 'Drag' ? MouseEvent : n === 'Clipboard' || n === 'Composition' ? UIEvent : Event, { PopState: { state: null }, HashChange: { oldURL: '', newURL: '' }, Storage: { key: null, oldValue: null, newValue: null, url: '' }, PageTransition: { persisted: false }, PromiseRejection: { promise: null, reason: undefined },
+        Animation: { animationName: '', elapsedTime: 0 }, Transition: { propertyName: '', elapsedTime: 0 }, MediaQueryList: { matches: false, media: '' }, Clipboard: { clipboardData: null }, Composition: { data: '' }, Drag: { dataTransfer: null } }[n] || {});
 CustomEvent.prototype.initCustomEvent = function (t, b, c, d) { this.initEvent(t, b, c); this.detail = d; };
 
 const list = (o, t) => { const m = o[L]; return m && m[t] || []; };
@@ -409,7 +442,7 @@ class EventTarget {
     removeEventListener(t, f, o) { const cap = !!(isObj(o) ? o.capture : o), m = this[L]; if (m && m[t]) m[t] = m[t].filter(x => x.f !== f || x.cap !== cap); }
     dispatchEvent(e) {
         const path = [];
-        e.target = this === G ? G : this; e.cancelBubble = false;
+        e.target = this !== G ? this : e.type === 'load' ? document : G; e.cancelBubble = false;
         if ($.isNode(this)) { for (let n = this.parentNode; n; n = n.parentNode) path.push(n); if (e.type !== 'load') path.push(G); }
         for (let i = path.length; i-- && !e.cancelBubble;) fire(path[i], e, true);
         if (!e.cancelBubble) fire(this, e, false, true);
@@ -421,12 +454,22 @@ class EventTarget {
 }
 G.EventTarget = EventTarget;
 for (const k of ['addEventListener', 'removeEventListener', 'dispatchEvent']) G[k] = EventTarget.prototype[k].bind(G);
-G.AbortController = class AbortController { constructor() { this.signal = new EventTarget(); this.signal.aborted = false; } abort(r) { if (this.signal.aborted) return; this.signal.aborted = true; this.signal.reason = r || new Error('AbortError'); this.signal.dispatchEvent(new Event('abort')); } };
+G.DOMException = class DOMException extends Error { constructor(m = '', n = 'Error') { super(m); def(this, { name: String(n), code: { NotFoundError: 8, NotSupportedError: 9, InvalidStateError: 11, SyntaxError: 12, InvalidAccessError: 15, SecurityError: 18, NetworkError: 19, AbortError: 20, QuotaExceededError: 22, TimeoutError: 23 }[n] || 0 }); } };
+class AbortSignal extends EventTarget {
+    constructor() { super(); this.aborted = false; this.reason = undefined; this.onabort = null; } throwIfAborted() { if (this.aborted) throw this.reason; }
+    static abort(r) { const c = new G.AbortController(); c.abort(r); return c.signal; }
+    static timeout(ms) { const c = new G.AbortController(); setTimeout(() => c.abort(new DOMException('The operation timed out', 'TimeoutError')), ms); return c.signal; }
+    static any(l) { const c = new G.AbortController(); for (const s of l) if (s.aborted) c.abort(s.reason); else s.addEventListener('abort', () => c.abort(s.reason)); return c.signal; }
+}
+G.AbortSignal = AbortSignal;
+G.AbortController = class AbortController { constructor() { this.signal = new AbortSignal(); } abort(r) { const s = this.signal; if (s.aborted) return; s.aborted = true; s.reason = r === undefined ? new DOMException('The operation was aborted', 'AbortError') : r; s.dispatchEvent(new Event('abort')); } };
 
 // ---------- вузли ----------
 const html = s => s === null || s === undefined ? '' : String(s);
 const toNode = x => $.isNode(x) ? x : $.ctext(x);
-const camel = k => k.replace(/-([a-z])/g, (m, c) => c.toUpperCase()), kebab = k => k.replace(/[A-Z]/g, c => '-' + c.toLowerCase());
+const memo = f => { const m = new Map(); return k => { let v = m.get(k); if (v === undefined) { v = f(k); if (m.size < 2000) m.set(k, v); } return v; }; };
+const camel = memo(k => k.replace(/-([a-z])/g, (m, c) => c.toUpperCase())), kebab = memo(k => k.replace(/[A-Z]/g, c => '-' + c.toLowerCase()));
+const named = a => { for (const e of a) for (const k of [e.id, e.name]) if (k && !(k in a)) def(a, { [k]: e }); return a; };      // form.elements.email, document.forms.search
 const listOf = a => { def(a, { item: i => a[i] || null, namedItem: n => a.find(x => x.id === n || x.name === n) || null }); return a; };
 class Node extends EventTarget {
     get nodeType() { return $.type(this); }
@@ -503,8 +546,9 @@ Object.defineProperty(CSSStyleDeclaration.prototype, 'cssFloat', { get() { retur
 
 const rect = n => { const [x, y, w, h] = $.cmd('rect', '', n) || [0, 0, 0, 0]; return { x, y, width: w, height: h, left: x, top: y, right: x + w, bottom: y + h, toJSON() { return { x, y, width: w, height: h }; } }; };
 const num = (n, a) => { const v = parseInt($.attr(n, a)); return isNaN(v) ? undefined : v; };
+const isSvg = n => { for (; n && $.type(n) === 1; n = $.parent(n)) { const t = $.tag(n); if (t === 'svg') return true; if (t === 'foreignobject') return false; } return false; };
 class Element extends Node {
-    get tagName() { return $.tag(this).toUpperCase(); } get localName() { return $.tag(this); } get namespaceURI() { return 'http://www.w3.org/1999/xhtml'; }
+    get tagName() { return $.tag(this).toUpperCase(); } get localName() { return $.tag(this); } get namespaceURI() { return isSvg(this) ? 'http://www.w3.org/2000/svg' : 'http://www.w3.org/1999/xhtml'; } get prefix() { return null; }
     get id() { return html($.attr(this, 'id')); } set id(v) { $.setAttr(this, 'id', v); }
     get className() { return html($.attr(this, 'class')); } set className(v) { $.setAttr(this, 'class', html(v)); }
     get classList() { return new DOMTokenList(this, 'class'); } set classList(v) { this.className = v; }
@@ -515,9 +559,11 @@ class Element extends Node {
     insertAdjacentText(w, s) { this.insertAdjacentElement(w, $.ctext(s)); }
     getAttribute(k) { return $.attr(this, String(k).toLowerCase()); } setAttribute(k, v) { $.setAttr(this, String(k).toLowerCase(), v); } removeAttribute(k) { $.delAttr(this, String(k).toLowerCase()); } hasAttribute(k) { return $.attr(this, String(k).toLowerCase()) !== null; }
     getAttributeNames() { return $.attrs(this); } hasAttributes() { return $.attrs(this).length > 0; } toggleAttribute(k, f) { const on = f === undefined ? !this.hasAttribute(k) : f; if (on) this.setAttribute(k, ''); else this.removeAttribute(k); return on; }
-    getAttributeNS(n, k) { return this.getAttribute(k); } setAttributeNS(n, k, v) { this.setAttribute(k, v); }
-    get attributes() { return $.attrs(this).map(name => ({ name, nodeName: name, value: $.attr(this, name), specified: true })); }
-    matches(s) { return $.matches(this, String(s)); } webkitMatchesSelector(s) { return this.matches(s); } closest(s) { for (let n = this; n && $.type(n) === 1; n = $.parent(n)) if ($.matches(n, String(s))) return n; return null; }
+    getAttributeNS(n, k) { return this.getAttribute(k); } setAttributeNS(n, k, v) { this.setAttribute(k, v); } hasAttributeNS(n, k) { return this.hasAttribute(k); } removeAttributeNS(n, k) { this.removeAttribute(k); }
+    getAttributeNode(k) { return this.attributes.find(a => a.name === String(k).toLowerCase()) || null; } setAttributeNode(a) { this.setAttribute(a.name, a.value); return null; } removeAttributeNode(a) { this.removeAttribute(a.name); return a; }
+    get attributes() { const n = this; return def($.attrs(n).map(name => ({ name, localName: name, nodeName: name, nodeType: 2, ownerElement: n, specified: true, get value() { return html($.attr(n, name)); }, set value(v) { $.setAttr(n, name, v); }, get nodeValue() { return this.value; }, get textContent() { return this.value; } })), {
+        item(i) { return this[i] || null; }, getNamedItem(k) { return this.find(a => a.name === String(k).toLowerCase()) || null; }, setNamedItem(a) { n.setAttribute(a.name, a.value); return null; }, removeNamedItem(k) { const a = this.getNamedItem(k); n.removeAttribute(k); return a; }, getNamedItemNS(x, k) { return this.getNamedItem(k); } }); }
+    matches(s) { return $.matches(this, String(s)); } webkitMatchesSelector(s) { return this.matches(s); } msMatchesSelector(s) { return this.matches(s); } closest(s) { for (let n = this; n && $.type(n) === 1; n = $.parent(n)) if ($.matches(n, String(s))) return n; return null; }
     get dataset() {
         const n = this, o = {};
         for (const a of $.attrs(n)) if (a.startsWith('data-')) Object.defineProperty(o, camel(a.slice(5)), { get: () => html($.attr(n, a)), set: v => $.setAttr(n, a, v), enumerable: true, configurable: true });
@@ -528,18 +574,20 @@ class Element extends Node {
     get offsetWidth() { return rect(this).width; } get offsetHeight() { return rect(this).height; } get offsetLeft() { return rect(this).x; } get offsetTop() { return rect(this).y; } get offsetParent() { return this.isConnected && this !== document.body && this !== document.documentElement && rect(this).width ? document.body : null; }
     get clientWidth() { return this === document.documentElement ? G.innerWidth : rect(this).width; } get clientHeight() { return this === document.documentElement ? G.innerHeight : rect(this).height; } get scrollWidth() { return rect(this).width; } get scrollHeight() { return rect(this).height; }
     get clientLeft() { return 0; } get clientTop() { return 0; } get scrollTop() { return this === document.documentElement ? G.scrollY : 0; } set scrollTop(v) { if (this === document.documentElement || this === document.body) G.scrollTo(0, v); } get scrollLeft() { return 0; } set scrollLeft(v) {}
-    scrollIntoView() { $.cmd('scroll', String(Math.max(0, rect(this).y - 8))); } scrollTo() {} scrollBy() {} animate() { return { play() {}, pause() {}, cancel() {}, finished: Promise.resolve(), addEventListener() {} }; }
-    focus() { $.cmd('focus', '', this); } blur() { $.cmd('blur', '', this); } click() { $.click(this); } attachShadow() { return this; } setPointerCapture() {} releasePointerCapture() {}
+    scrollIntoView() { $.cmd('scroll', String(Math.max(0, rect(this).y - 8))); } scroll() {} scrollTo() {} scrollBy() {} getAnimations() { return []; } animate() { return { play() {}, pause() {}, cancel() {}, finished: Promise.resolve(), addEventListener() {} }; }
+    focus() { $.cmd('focus', '', this); } blur() { $.cmd('blur', '', this); } click() { $.click(this); } attachShadow() { return this; } setPointerCapture() {} releasePointerCapture() {} hasPointerCapture() { return false; } get shadowRoot() { return null; } get assignedSlot() { return null; }
+    requestFullscreen() { return Promise.reject(new TypeError('Fullscreen is not supported')); } checkVisibility() { return this.isConnected && $.computed(this, 'display') !== 'none'; } get outerText() { return this.innerText; }
+    get contentEditable() { return html($.attr(this, 'contenteditable')) || 'inherit'; } set contentEditable(v) { $.setAttr(this, 'contenteditable', html(v)); } get draggable() { return $.attr(this, 'draggable') === 'true'; } set draggable(v) { $.setAttr(this, 'draggable', String(!!v)); }
     get innerText() { return $.text(this).replace(/[ \t\n]+/g, ' ').trim(); } set innerText(v) { $.setText(this, html(v)); }
     get hidden() { return this.hasAttribute('hidden'); } set hidden(v) { this.toggleAttribute('hidden', !!v); }
     get isContentEditable() { return false; }
 }
-const DS = Symbol('dataset'), ST = Symbol('style'), FR = Symbol('frame');
+const SH = Symbol('sheet'), CX = Symbol('canvas'), DS = Symbol('dataset'), ST = Symbol('style'), FR = Symbol('frame');
 def(Element.prototype, parentMix); def(Element.prototype, childMix);
 // Властивості, що просто відображають атрибут
-for (const [p, a] of [['title'], ['lang'], ['dir'], ['alt'], ['name'], ['rel'], ['target'], ['type'], ['placeholder'], ['htmlFor', 'for'], ['htmlContent', 'content'], ['media'], ['method'], ['accept'], ['role'], ['label'], ['srcset'], ['sizes'], ['loading'], ['crossOrigin', 'crossorigin'], ['slot'], ['accessKey', 'accesskey'], ['download'], ['cite'], ['scope'], ['pattern'], ['min'], ['max'], ['step'], ['align'], ['bgColor', 'bgcolor'], ['charset'], ['content'], ['enctype'], ['autocomplete']])
+for (const [p, a] of [['title'], ['lang'], ['dir'], ['alt'], ['name'], ['rel'], ['target'], ['type'], ['placeholder'], ['htmlFor', 'for'], ['htmlContent', 'content'], ['media'], ['method'], ['accept'], ['role'], ['label'], ['srcset'], ['sizes'], ['loading'], ['crossOrigin', 'crossorigin'], ['slot'], ['accessKey', 'accesskey'], ['download'], ['cite'], ['scope'], ['pattern'], ['min'], ['max'], ['step'], ['align'], ['bgColor', 'bgcolor'], ['charset'], ['content'], ['enctype'], ['autocomplete'], ['nonce'], ['popover'], ['integrity'], ['httpEquiv', 'http-equiv'], ['decoding'], ['inputMode', 'inputmode'], ['summary'], ['headers']])
     Object.defineProperty(Element.prototype, p, { get() { const v = $.attr(this, a || p); return v === null && p === 'type' && this.localName === 'input' ? 'text' : p === 'content' && this.localName === 'template' ? this : html(v); }, set(v) { $.setAttr(this, a || p, html(v)); }, configurable: true });
-for (const [p, a] of [['disabled'], ['readOnly', 'readonly'], ['required'], ['multiple'], ['autofocus'], ['open'], ['async'], ['defer'], ['controls'], ['loop'], ['muted'], ['autoplay'], ['noValidate', 'novalidate'], ['defaultChecked', 'checked'], ['reversed']])
+for (const [p, a] of [['disabled'], ['readOnly', 'readonly'], ['required'], ['multiple'], ['autofocus'], ['open'], ['async'], ['defer'], ['controls'], ['loop'], ['muted'], ['autoplay'], ['noValidate', 'novalidate'], ['defaultChecked', 'checked'], ['reversed'], ['inert'], ['noModule', 'nomodule'], ['allowFullscreen', 'allowfullscreen']])
     Object.defineProperty(Element.prototype, p, { get() { return $.attr(this, a || p) !== null; }, set(v) { this.toggleAttribute(a || p, !!v); }, configurable: true });
 for (const [p, dflt] of [['tabIndex', -1], ['maxLength', -1], ['colSpan', 1], ['rowSpan', 1], ['size', 20], ['rows', 2], ['cols', 20], ['start', 1], ['border', 0], ['cellPadding', 0], ['cellSpacing', 0]])
     Object.defineProperty(Element.prototype, p, { get() { if (p === 'rows' && this.localName !== 'textarea') return listOf($.byTag(this, 'tr')); const v = num(this, p.toLowerCase()); return v === undefined ? dflt : v; }, set(v) { $.setAttr(this, p.toLowerCase(), v); }, configurable: true });
@@ -556,20 +604,58 @@ def(Element.prototype, {
     add(o, b) { this.insertBefore(o, typeof b === 'number' ? this.options[b] : b || null); },
     get text() { return this.localName === 'body' ? '' : $.text(this).trim(); }, set text(v) { $.setText(this, v); },
     get form() { return this.closest('form'); }, get labels() { return this.id ? document.querySelectorAll('label[for="' + this.id + '"]') : []; }, get control() { return this.htmlFor ? document.getElementById(this.htmlFor) : this.querySelector('input,select,textarea'); },
-    get elements() { return listOf(this.querySelectorAll('input,select,textarea,button')); }, submit() { $.cmd('submit', '', this); }, requestSubmit() { $.submit(this); }, reset() { for (const e of this.elements) { if (e.type === 'checkbox' || e.type === 'radio') e.checked = e.defaultChecked; else if (e.localName !== 'button' && e.localName !== 'select') e.value = e.localName === 'textarea' ? e.textContent : e.defaultValue; } },
+    get elements() { return named(listOf(this.querySelectorAll('input,select,textarea,button'))); }, submit() { $.cmd('submit', '', this); }, requestSubmit() { $.submit(this); }, reset() { for (const e of this.elements) { if (e.type === 'checkbox' || e.type === 'radio') e.checked = e.defaultChecked; else if (e.localName !== 'button' && e.localName !== 'select') e.value = e.localName === 'textarea' ? e.textContent : e.defaultValue; } },
     checkValidity() { return !this.required || this.value !== ''; }, reportValidity() { return this.checkValidity(); }, setCustomValidity() {}, get validity() { return { valid: this.checkValidity() }; }, select() { this.focus(); }, setSelectionRange() {}, get selectionStart() { return this.value.length; }, set selectionStart(v) {}, get selectionEnd() { return this.value.length; }, set selectionEnd(v) {},
     get width() { const v = num(this, 'width'); return v === undefined ? rect(this).width : v; }, set width(v) { $.setAttr(this, 'width', v); }, get height() { const v = num(this, 'height'); return v === undefined ? rect(this).height : v; }, set height(v) { $.setAttr(this, 'height', v); },
     get naturalWidth() { return ($.cmd('natural', '', this) || [0])[0]; }, get naturalHeight() { return ($.cmd('natural', '', this) || [0, 0])[1]; }, get complete() { return true; }, decode() { return Promise.resolve(); },
     get cells() { return listOf($.elems(this).filter(x => x.localName === 'td' || x.localName === 'th')); }, get tBodies() { return listOf($.elems(this).filter(x => x.localName === 'tbody')); }, get rowIndex() { const t = this.closest('table'); return t ? $.byTag(t, 'tr').indexOf(this) : -1; }, get cellIndex() { return this.parentNode ? this.parentNode.cells.indexOf(this) : -1; },
     insertRow(i = -1) { const b = this.localName === 'table' ? this.tBodies[0] || this.appendChild($.create('tbody')) : this, r = $.create('tr'); b.insertBefore(r, i < 0 ? null : $.elems(b)[i] || null); return r; }, insertCell(i = -1) { const c = $.create('td'); this.insertBefore(c, i < 0 ? null : this.cells[i] || null); return c; }, deleteRow(i) { const r = $.byTag(this, 'tr'); $.remove(r[i < 0 ? r.length - 1 : i]); },
-    showModal() { this.open = true; }, show() { this.open = true; }, close() { this.open = false; }, play() { return Promise.reject(new Error('NotSupportedError: media playback is not supported')); }, pause() {}, load() {}, get paused() { return true; }, canPlayType() { return ''; }, getContext() { return null; },
-    get sheet() { return null; },
+    showModal() { this.open = true; }, show() { this.open = true; }, close() { this.open = false; }, play() { return Promise.reject(new Error('NotSupportedError: media playback is not supported')); }, pause() {}, load() {}, get paused() { return true; }, canPlayType() { return ''; }, getContext(t) { return this.localName === 'canvas' && t === '2d' ? this[CX] || (def(this, { [CX]: canvas2d(this) }), this[CX]) : null; }, toDataURL() { return 'data:,'; }, toBlob(f) { setTimeout(() => f(null), 0); },
+    get sheet() { return this.localName === 'style' && this.isConnected ? this[SH] || (def(this, { [SH]: new CSSStyleSheet(D, this) }), this[SH]) : null; },
     // Вміст <iframe> не вантажимо; порожній документ - щоб бібліотеки, які ним користуються, не падали
-    get contentDocument() { if (this.localName !== 'iframe') return undefined; if (!this[FR]) { const b = $.create('body'); def(this, { [FR]: { body: b, head: $.create('head'), documentElement: b, readyState: 'complete', open() { return this; }, write() {}, close() {}, createElement: t => $.create(t), createTextNode: t => $.ctext(t), getElementById: () => null, querySelector: q => b.querySelector(q), querySelectorAll: q => b.querySelectorAll(q), addEventListener() {}, removeEventListener() {} } }); } return this[FR]; },
+    get contentDocument() { if (this.localName !== 'iframe') return undefined; if (!this[FR]) { const b = $.create('body'); def(this, { [FR]: { body: b, head: $.create('head'), documentElement: b, readyState: 'complete', open() { return this; }, write() {}, close() {}, createElement: t => $.create(t), createTextNode: t => $.ctext(t), getElementById: () => null, getElementsByTagName(t) { return t === 'head' ? listOf([this.head]) : t === 'body' ? listOf([b]) : b.getElementsByTagName(t); }, getElementsByClassName: c => b.getElementsByClassName(c), createDocumentFragment: () => $.cfrag(), createComment: () => $.ctext(''), querySelector: q => b.querySelector(q), querySelectorAll: q => b.querySelectorAll(q), addEventListener() {}, removeEventListener() {} } }); } return this[FR]; },
     get contentWindow() { return this.localName === 'iframe' ? { document: this.contentDocument, postMessage() {}, addEventListener() {}, removeEventListener() {}, location: { href: 'about:blank' } } : undefined; },
 });
+// Полотна не малюємо: контекст приймає всі команди й нічого не показує, щоб через графік не зупинявся решта скрипту
+const canvas2d = c => {
+    const data = (w, h) => ({ width: w, height: h, colorSpace: 'srgb', data: new Uint8ClampedArray(w * h > 262144 ? 0 : w * h * 4) });
+    const x = { canvas: c, fillStyle: '#000000', strokeStyle: '#000000', lineWidth: 1, lineCap: 'butt', lineJoin: 'miter', miterLimit: 10, globalAlpha: 1, globalCompositeOperation: 'source-over', font: '10px sans-serif', textAlign: 'start', textBaseline: 'alphabetic', shadowBlur: 0, shadowColor: 'rgba(0, 0, 0, 0)', shadowOffsetX: 0, shadowOffsetY: 0, imageSmoothingEnabled: true, filter: 'none',
+        measureText(s) { const w = String(s).length * (parseFloat(this.font.replace(/^[^\d]*/, '')) || 10) * 0.55; return { width: w, actualBoundingBoxLeft: 0, actualBoundingBoxRight: w, actualBoundingBoxAscent: 8, actualBoundingBoxDescent: 2, fontBoundingBoxAscent: 9, fontBoundingBoxDescent: 2 }; },
+        getImageData: (a, b, w, h) => data(w, h), createImageData: (w, h) => isObj(w) ? data(w.width, w.height) : data(w, h), createPattern: () => ({ setTransform() {} }), isPointInPath: () => false, isPointInStroke: () => false, getLineDash: () => [], getContextAttributes: () => ({ alpha: true }) };
+    for (const k of ['createLinearGradient', 'createRadialGradient', 'createConicGradient']) x[k] = () => ({ addColorStop() {} });
+    for (const k of 'save restore scale rotate translate transform setTransform resetTransform clearRect fillRect strokeRect beginPath closePath moveTo lineTo bezierCurveTo quadraticCurveTo arc arcTo ellipse rect roundRect fill stroke clip fillText strokeText drawImage putImageData setLineDash drawFocusIfNeeded reset'.split(' ')) x[k] = () => {};
+    return x;
+};
 const pick = (s, o) => { for (const x of s.options) if (x !== o) $.delAttr(x, 'selected'); $.setAttr(o, 'selected', ''); };
 const check = (n, v) => { if (v && n.type === 'radio' && n.name) for (const r of $.queryAll(n.closest('form') || document, 'input[type=radio]')) if (r !== n && r.name === n.name) $.setChecked(r, false); $.setChecked(n, !!v); };
+
+// Веб-шрифтів немає: FontFace "завантажується" одразу, а текст малюється найближчим вбудованим шрифтом
+class FontFace { constructor(f, src, o = {}) { Object.assign(this, { family: String(f), style: 'normal', weight: 'normal', stretch: 'normal', unicodeRange: 'U+0-10FFFF', display: 'auto' }, o); this.status = 'unloaded'; this.loaded = Promise.resolve(this); } load() { this.status = 'loaded'; return this.loaded; } }
+class FontFaceSet extends EventTarget {
+    constructor() { super(); def(this, { [D]: new Set() }); this.status = 'loaded'; this.onloading = this.onloadingdone = this.onloadingerror = null; this.ready = Promise.resolve(this); }
+    add(f) { this[D].add(f); return this; } delete(f) { return this[D].delete(f); } has(f) { return this[D].has(f); } clear() { this[D].clear(); } forEach(f, t) { this[D].forEach(f, t); } get size() { return this[D].size; } [I]() { return this[D][I](); } values() { return this[D].values(); }
+    check() { return true; } load() { return Promise.resolve([]); }
+}
+const FONTS = new FontFaceSet(), AS = Symbol('adopted'), DOCTYPE = { name: 'html', publicId: '', systemId: '', nodeType: 10, nodeName: 'html' };
+const NodeFilter = { FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3, SHOW_ALL: 0xFFFFFFFF, SHOW_ELEMENT: 1, SHOW_TEXT: 4, SHOW_COMMENT: 128, SHOW_DOCUMENT: 256, SHOW_DOCUMENT_FRAGMENT: 1024 };
+class TreeWalker {
+    constructor(r, w, f) { def(this, { [D]: { w: w === null ? -1 : w | 0, f } }); this.root = this.currentNode = r; this.whatToShow = w; this.filter = f || null; }
+    [L](n) { const { w, f } = this[D]; return !(w & 1 << $.type(n) - 1) ? 3 : f ? (isFn(f) ? f(n) : f.acceptNode(n)) : 1; }
+    nextNode() {
+        let n = this.currentNode, skip = false;
+        for (;;) {
+            let q = skip ? null : $.first(n);
+            while (!q && n && n !== this.root) { q = $.next(n); if (!q) n = $.parent(n); }
+            if (!q) return null;
+            n = q; const v = this[L](n); skip = v === 2;
+            if (v === 1) return this.currentNode = n;
+        }
+    }
+    parentNode() { for (let n = this.currentNode; n && n !== this.root;) { n = $.parent(n); if (n && this[L](n) === 1) return this.currentNode = n; } return null; }
+    previousNode() { for (let n = this.currentNode; n && n !== this.root;) { let q = $.prev(n); if (q) for (let c; (c = $.elems(q).length || $.first(q) ? q.lastChild : null);) q = c; n = q || $.parent(n); if (n && this[L](n) === 1) return this.currentNode = n; } return null; }
+    firstChild() { for (let n = $.first(this.currentNode); n; n = $.next(n)) if (this[L](n) === 1) return this.currentNode = n; return null; } nextSibling() { for (let n = $.next(this.currentNode); n; n = $.next(n)) if (this[L](n) === 1) return this.currentNode = n; return null; }
+}
+class NodeIterator extends TreeWalker { nextNode() { if (!this[I]) { def(this, { [I]: true }); if (this[L](this.root) === 1) return this.root; } return super.nextNode(); } detach() {} }
 
 class Document extends Node {
     get documentElement() { return $.elems(this)[0] || null; } get body() { return $.query(this, 'body'); } set body(b) { const o = this.body; if (o) o.replaceWith(b); } get head() { return $.query(this, 'head'); }
@@ -578,24 +664,32 @@ class Document extends Node {
     createElement(t) { return $.create(String(t)); } createElementNS(n, t) { return $.create(String(t)); } createTextNode(s) { return $.ctext(s); } createDocumentFragment() { return $.cfrag(); } createComment() { return $.ctext(''); } createAttribute(n) { return { name: n, value: '' }; }
     createEvent(t) { return new (G[t] || G[t.replace(/s$/, '')] || Event)(''); } importNode(n, d) { return $.clone(n, d); } adoptNode(n) { $.remove(n); return n; }
     createRange() { return { setStart() {}, setEnd() {}, selectNode() {}, selectNodeContents() {}, collapse() {}, createContextualFragment: s => $.frag(s), getBoundingClientRect: () => rect(document.body), getClientRects: () => [] }; }
-    createTreeWalker(r, w = -1) { let n = r; return { get currentNode() { return n; }, nextNode() { for (;;) { let q = $.first(n); while (!q && n && n !== r) { q = $.next(n); if (!q) n = $.parent(n); } if (!q) return null; n = q; if (w & 1 << $.type(n) - 1) return n; } } }; }
+    createTreeWalker(r, w = -1, f) { return new TreeWalker(r, w, f); } createNodeIterator(r, w = -1, f) { return new NodeIterator(r, w, f); } createAttributeNS(n, k) { return { name: k, value: '' }; } createCDATASection(s) { return $.ctext(s); } createProcessingInstruction() { return $.ctext(''); }
+    get doctype() { return DOCTYPE; } get dir() { const e = this.documentElement; return e ? e.dir : ''; } set dir(v) { this.documentElement.dir = v; } get designMode() { return 'off'; } set designMode(v) {} get anchors() { return listOf($.queryAll(this, 'a[name]')); } get embeds() { return listOf($.byTag(this, 'embed')); } get plugins() { return this.embeds; }
+    get fullscreenEnabled() { return false; } get fullscreenElement() { return null; } exitFullscreen() { return Promise.reject(new TypeError('Fullscreen is not supported')); } get adoptedStyleSheets() { return this[AS] || (def(this, { [AS]: [] }), this[AS]); } set adoptedStyleSheets(v) { def(this, { [AS]: [...v] }); }
+    getAnimations() { return []; } queryCommandSupported() { return false; } queryCommandEnabled() { return false; } queryCommandState() { return false; } hasStorageAccess() { return Promise.resolve(false); } elementsFromPoint() { return []; } caretRangeFromPoint() { return null; } get pointerLockElement() { return null; }
     write(...a) { const s = a.join(''), c = this.currentScript, f = $.frag(s, 'body'); if (c && $.parent(c)) ran(f, () => $.insert($.parent(c), f, $.next(c))); else ran(f, () => $.insert(this.body, f)); } writeln(...a) { this.write(...a, '\n'); } open() { return this; } close() {}
-    get forms() { return listOf($.byTag(this, 'form')); } get images() { return listOf($.byTag(this, 'img')); } get links() { return listOf($.queryAll(this, 'a[href]')); } get scripts() { return listOf($.byTag(this, 'script')); } get all() { return listOf($.byTag(this, '*')); } get styleSheets() { return []; }
+    get forms() { return named(listOf($.byTag(this, 'form'))); } get images() { return listOf($.byTag(this, 'img')); } get links() { return listOf($.queryAll(this, 'a[href]')); } get scripts() { return listOf($.byTag(this, 'script')); } get all() { return listOf($.byTag(this, '*')); } get styleSheets() { return listOf($.byTag(this, 'style').map(s => s.sheet)); }
     get URL() { return $.info('url'); } get documentURI() { return $.info('url'); } get location() { return G.location; } set location(v) { G.location.href = v; } get domain() { return G.location.hostname; } get referrer() { return ''; } get lastModified() { return ''; } get characterSet() { return 'UTF-8'; } get charset() { return 'UTF-8'; } get contentType() { return 'text/html'; } get compatMode() { return 'CSS1Compat'; }
     get readyState() { return $.info('state'); } get activeElement() { return $.focused || this.body; } get defaultView() { return G; } get hidden() { return false; } get visibilityState() { return 'visible'; } hasFocus() { return true; } get scrollingElement() { return this.documentElement; }
     get cookie() { return $.info('cookie') || ''; } set cookie(v) { $.cmd('cookie', String(v)); }
-    get currentScript() { return $.script || null; } get implementation() { return { createHTMLDocument: () => ({ body: $.create('body'), createElement: t => $.create(t) }), hasFeature: () => true }; } get fonts() { return { ready: Promise.resolve(), load: () => Promise.resolve([]), addEventListener() {} }; }
+    get currentScript() { return $.script || null; } get implementation() { return { createHTMLDocument: () => ({ body: $.create('body'), createElement: t => $.create(t) }), hasFeature: () => true }; } get fonts() { return FONTS; }
     execCommand() { return false; } elementFromPoint(x, y) { return null; } getSelection() { return G.getSelection(); } evaluate() { return null; }
 }
 def(Document.prototype, parentMix);
 $.protos(Element.prototype, Text.prototype, Document.prototype, DocumentFragment.prototype);
-def(G, { Node, Element, Text, Document, DocumentFragment, DOMTokenList, CSSStyleDeclaration, NodeList: Array, HTMLCollection: Array, HTMLElement: Element, HTMLDocument: Document, Comment: Text, CharacterData: Text, SVGElement: class SVGElement {}, ShadowRoot: class ShadowRoot {} });
-for (const [c, ...t] of [['Input', 'input'], ['Button', 'button'], ['Select', 'select'], ['TextArea', 'textarea'], ['Form', 'form'], ['Anchor', 'a'], ['Image', 'img'], ['Div', 'div'], ['Span', 'span'], ['Paragraph', 'p'], ['Table', 'table'], ['Script', 'script'], ['Style', 'style'], ['Link', 'link'], ['Canvas', 'canvas'], ['Video', 'video'], ['Audio', 'audio'], ['Media', 'video', 'audio'], ['Iframe', 'iframe'], ['IFrame', 'iframe'], ['Template', 'template'], ['Body', 'body'], ['Label', 'label'], ['Option', 'option'], ['UList', 'ul'], ['LI', 'li'], ['Heading', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']]) {
-    const C = class {}; Object.defineProperty(C, 'name', { value: 'HTML' + c + 'Element' });
-    G['HTML' + c + 'Element'] = C;                           // усі елементи мають один прототип, тому instanceof дивиться на ім'я тега
-    Object.defineProperty(C, Symbol.hasInstance, { value: n => $.isNode(n) && $.type(n) === 1 && t.includes($.tag(n)) });
+def(G, { Node, Element, Text, Document, DocumentFragment, DOMTokenList, CSSStyleDeclaration, NodeList: Array, HTMLCollection: Array, HTMLElement: Element, HTMLDocument: Document, Comment: Text, CharacterData: Text, ShadowRoot: class ShadowRoot {}, FontFace, FontFaceSet, NodeFilter, TreeWalker, NodeIterator });
+const kind = (name, test) => {                               // усі елементи мають один прототип, тому instanceof перевіряє тег
+    const C = class {}; Object.defineProperty(C, 'name', { value: name }); G[name] = C;
+    Object.defineProperty(C, Symbol.hasInstance, { value: n => $.isNode(n) && $.type(n) === 1 && test($.tag(n), n) });
     Object.setPrototypeOf(C.prototype, Element.prototype);
-}
+};
+for (const [c, ...t] of [['Input', 'input'], ['Button', 'button'], ['Select', 'select'], ['TextArea', 'textarea'], ['Form', 'form'], ['Anchor', 'a'], ['Image', 'img'], ['Div', 'div'], ['Span', 'span'], ['Paragraph', 'p'], ['Table', 'table'], ['Script', 'script'], ['Style', 'style'], ['Link', 'link'], ['Canvas', 'canvas'], ['Video', 'video'], ['Audio', 'audio'], ['Media', 'video', 'audio'], ['Iframe', 'iframe'], ['IFrame', 'iframe'], ['Template', 'template'], ['Body', 'body'], ['Label', 'label'], ['Option', 'option'], ['UList', 'ul'], ['LI', 'li'], ['Heading', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'],
+    ['Html', 'html'], ['Head', 'head'], ['Meta', 'meta'], ['Title', 'title'], ['Base', 'base'], ['OList', 'ol'], ['DList', 'dl'], ['BR', 'br'], ['HR', 'hr'], ['Pre', 'pre'], ['Quote', 'blockquote', 'q'], ['Picture', 'picture'], ['Source', 'source'], ['Track', 'track'], ['Slot', 'slot'], ['Dialog', 'dialog'], ['Details', 'details'], ['OptGroup', 'optgroup'], ['FieldSet', 'fieldset'], ['Legend', 'legend'],
+    ['TableRow', 'tr'], ['TableCell', 'td', 'th'], ['TableSection', 'tbody', 'thead', 'tfoot'], ['TableCol', 'col', 'colgroup'], ['TableCaption', 'caption'], ['Object', 'object'], ['Embed', 'embed'], ['Param', 'param'], ['Map', 'map'], ['Area', 'area'], ['Progress', 'progress'], ['Meter', 'meter'], ['Output', 'output'], ['DataList', 'datalist'], ['Data', 'data'], ['Time', 'time'], ['Unknown'], ['Font', 'font'], ['Marquee', 'marquee']])
+    kind('HTML' + c + 'Element', x => t.includes(x));
+kind('SVGElement', (t, n) => isSvg(n)); kind('SVGGraphicsElement', (t, n) => isSvg(n)); kind('SVGGeometryElement', (t, n) => isSvg(n) && /^(path|rect|circle|ellipse|line|polygon|polyline)$/.test(t));
+for (const [c, t] of [['SVG'], ['G'], ['Path'], ['Rect'], ['Circle'], ['Ellipse'], ['Line'], ['Polygon'], ['Polyline'], ['Text'], ['TSpan'], ['Use'], ['Image'], ['Defs'], ['Symbol'], ['Style'], ['Title'], ['Marker'], ['Mask'], ['Pattern'], ['Filter'], ['ClipPath'], ['LinearGradient'], ['RadialGradient'], ['Stop'], ['ForeignObject'], ['Animate'], ['A']]) kind('SVG' + c + 'Element', (x, n) => x === c.toLowerCase() && isSvg(n));
 const document = $.root();
 def(G, { document, window: G, self: G, top: G, parent: G, frames: G, opener: null, frameElement: null, name: '', closed: false, length: 0 });
 G.Image = function (w, h) { const n = $.create('img'); if (w) n.width = w; if (h) n.height = h; return n; };
@@ -688,19 +782,35 @@ G.navigator = { userAgent: 'Mozilla/5.0 (FreedomOS; x86_64) FreedomOS/1.5', appN
 const view = i => () => ($.cmd('view') || [800, 600, 0, 0])[i];
 for (const [k, i] of [['innerWidth', 0], ['innerHeight', 1], ['outerWidth', 0], ['outerHeight', 1], ['scrollY', 2], ['pageYOffset', 2]]) Object.defineProperty(G, k, { get: view(i), configurable: true });
 def(G, { scrollX: 0, pageXOffset: 0, screenX: 0, screenY: 0, devicePixelRatio: 1 });
-G.screen = { width: 1024, height: 768, availWidth: 1024, availHeight: 736, colorDepth: 24, pixelDepth: 24, orientation: { type: 'landscape-primary', angle: 0 } };
+G.screen = { get width() { return Math.max(1024, G.innerWidth); }, get height() { return Math.max(768, G.innerHeight); }, get availWidth() { return this.width; }, get availHeight() { return this.height; }, availLeft: 0, availTop: 0, colorDepth: 24, pixelDepth: 24, orientation: { type: 'landscape-primary', angle: 0 } };
 G.scrollTo = G.scroll = (x, y) => { if (isObj(x)) y = x.top; if (y !== undefined) $.cmd('scroll', String(Math.max(0, Math.round(y)))); }; G.scrollBy = (x, y) => G.scrollTo(0, G.scrollY + (isObj(x) ? x.top || 0 : y));
 G.alert = (m = '') => { $.cmd('alert', String(m)); }; G.confirm = m => { $.cmd('alert', String(m)); return true; }; G.prompt = (m, d = null) => { $.cmd('alert', String(m)); return d; };
 G.open = u => { if (u) $.cmd('nav', String(u)); return null; }; G.close = G.print = G.stop = G.focus = G.blur = G.postMessage = G.moveTo = G.resizeTo = () => {};
 G.getSelection = () => ({ rangeCount: 0, isCollapsed: true, toString: () => '', removeAllRanges() {}, addRange() {}, getRangeAt: () => null });
-G.getComputedStyle = n => { const s = n.style, get = k => { k = kebab(k); return $.computed(n, k) || s.getPropertyValue(k) || (k === 'width' || k === 'height' ? rect(n)[k] + 'px' : k === 'opacity' ? '1' : ''); }, o = { getPropertyValue: get }; for (const p of PROPS) Object.defineProperty(o, camel(p), { get: () => get(p), enumerable: true }); return o; };
+class ComputedStyle {                                         // властивості - геттери на прототипі: сторінки викликають getComputedStyle тисячами
+    constructor(n) { def(this, { [D]: n }); }
+    getPropertyValue(k) { const n = this[D]; k = String(k); if (!k.startsWith('--')) k = kebab(k); return $.computed(n, k) || (n.hasAttribute('style') ? n.style.getPropertyValue(k) : '') || (k === 'width' || k === 'height' ? rect(n)[k] + 'px' : k === 'opacity' ? '1' : ''); }
+    getPropertyPriority() { return ''; } setProperty() {} removeProperty() { return ''; } get length() { return PROPS.length; } item(i) { return PROPS[i] || ''; } get cssText() { return ''; } get cssFloat() { return this.getPropertyValue('float'); }
+}
+for (const p of PROPS) for (const k of new Set([p, camel(p)])) Object.defineProperty(ComputedStyle.prototype, k, { get() { return this.getPropertyValue(p); }, enumerable: k === camel(p), configurable: true });
+G.getComputedStyle = n => new ComputedStyle(n);
 G.matchMedia = q => ({ media: q, matches: !!$.cmd('media', String(q)), onchange: null, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {} });
 class Observer { constructor(f) { def(this, { [D]: f }); } observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } }
 G.MutationObserver = class MutationObserver extends Observer {}; G.PerformanceObserver = class PerformanceObserver extends Observer {}; G.ReportingObserver = class ReportingObserver extends Observer {};
 G.ResizeObserver = class ResizeObserver extends Observer { observe(n) { setTimeout(() => this[D]([{ target: n, contentRect: rect(n) }], this), 0); } };
 G.IntersectionObserver = class IntersectionObserver extends Observer { observe(n) { setTimeout(() => this[D]([{ target: n, isIntersecting: true, intersectionRatio: 1, boundingClientRect: rect(n), time: $.ms() }], this), 0); } };      // усе одразу "видно": ледачі картинки мають завантажитись
 G.performance = { now: () => $.ms(), timeOrigin: $.now() - $.ms(), mark() {}, measure() {}, clearMarks() {}, clearMeasures() {}, getEntriesByType: () => [], getEntriesByName: () => [], getEntries: () => [], timing: { navigationStart: $.now() } };
-G.CSSStyleSheet = class CSSStyleSheet { constructor() { this.cssRules = this.rules = []; } insertRule() { return 0; } deleteRule() {} replaceSync() {} replace() { return Promise.resolve(this); } };
+// style.sheet: правила, додані скриптом (styled-components, emotion), переписуємо в текст елемента <style> одним разом наприкінці задачі
+const splitRules = t => { const r = []; let d = 0, at = 0, q = ''; t = t.replace(/\/\*[^]*?\*\//g, ''); for (let i = 0; i < t.length; i++) { const c = t[i]; if (q) { if (c === '\\') i++; else if (c === q) q = ''; } else if (c === '"' || c === "'") q = c; else if (c === '{') d++; else if ((c === '}' && --d <= 0) || (c === ';' && !d)) { const s = t.slice(at, i + 1).trim(); if (s) r.push(s); at = i + 1; d = 0; } } return r; };
+class CSSStyleSheet {
+    constructor(k, n) { const own = k === D ? n : null; def(this, { [D]: { r: (own ? splitRules($.text(own)) : []).map(rule), n: own, wait: false } }); this.ownerNode = own; this.disabled = false; this.type = 'text/css'; this.href = null; this.title = null; this.media = { mediaText: '', length: 0 }; }
+    get cssRules() { return listOf(this[D].r); } get rules() { return this.cssRules; }
+    insertRule(t, i = 0) { const m = this[D]; if (i > m.r.length) throw new DOMException('The index is not in the allowed range', 'IndexSizeError'); m.r.splice(i, 0, rule(String(t))); touch(m); return i; } deleteRule(i) { this[D].r.splice(i, 1); touch(this[D]); }
+    addRule(s, t, i) { this.insertRule(s + '{' + t + '}', i === undefined ? this[D].r.length : i); return -1; } removeRule(i = 0) { this.deleteRule(i); } replaceSync(t) { this[D].r = splitRules(String(t)).map(rule); touch(this[D]); } replace(t) { this.replaceSync(t); return Promise.resolve(this); }
+}
+const rule = t => ({ cssText: t, type: t[0] === '@' ? (/^@media/.test(t) ? 4 : /^@keyframes/.test(t) ? 7 : /^@font-face/.test(t) ? 5 : 3) : 1, selectorText: t.slice(0, Math.max(0, t.indexOf('{'))).trim(), style: { cssText: t.slice(t.indexOf('{') + 1, -1).trim() } });
+const touch = m => { if (m.n && !m.wait) { m.wait = true; later.push(() => { m.wait = false; $.setText(m.n, m.r.map(x => x.cssText).join('\n')); }); } };
+G.CSSStyleSheet = CSSStyleSheet;
 G.CSS = { supports: () => true, escape: s => String(s).replace(/[^\w-]/g, c => '\\' + c) };
 def(G, { ' import': () => Promise.reject(new TypeError('Modules are not supported')) });
 G.customElements = { define() {}, get() {}, whenDefined: () => new Promise(() => {}), upgrade() {} };
@@ -710,7 +820,21 @@ class FormData { constructor(f) { const l = []; if (f) for (const e of f.element
 for (const k of ['get', 'getAll', 'has', 'set', 'append', 'delete', 'forEach', 'entries', 'keys', 'values', I]) FormData.prototype[k] = URLSearchParams.prototype[k];
 G.FormData = FormData; G.Blob = class Blob { constructor(p = [], o = {}) { this[D] = p.join(''); this.size = this[D].length; this.type = o.type || ''; } text() { return Promise.resolve(this[D]); } }; G.File = class File extends G.Blob {}; G.FileReader = class FileReader extends EventTarget {};
 G.Worker = G.SharedWorker = G.WebSocket = G.EventSource = G.BroadcastChannel = function () { throw new Error('Not supported'); }; G.MessageChannel = function () { const a = new EventTarget(), b = new EventTarget(), link = (x, y) => { x.postMessage = d => { setTimeout(() => { const e = new MessageEvent('message', { data: d }); if (isFn(y.onmessage)) y.onmessage(e); y.dispatchEvent(e); }, 0); }; x.start = x.close = () => {}; }; link(a, b); link(b, a); this.port1 = a; this.port2 = b; };
-def(G, { onload: null, onerror: null, onresize: null, onscroll: null });
+def(G, { onload: null, onerror: null, onresize: null, onscroll: null, onpopstate: null, onhashchange: null, onbeforeunload: null, onunload: null, onmessage: null, onunhandledrejection: null, event: undefined, isSecureContext: true, get origin() { return G.location.origin; } });
+G.reportError = fail; G.find = () => false;
+G.visualViewport = Object.assign(new EventTarget(), { scale: 1, offsetLeft: 0, offsetTop: 0, pageLeft: 0 }); for (const [k, i] of [['width', 0], ['height', 1], ['pageTop', 2]]) Object.defineProperty(G.visualViewport, k, { get: view(i), enumerable: true });
+// Класи, про які питають через typeof, instanceof або prototype; справжні об'єкти отримують ці прототипи
+for (const [n, o] of [['History', G.history], ['Location', G.location], ['Navigator', G.navigator], ['Screen', G.screen], ['Performance', G.performance], ['Crypto', G.crypto], ['CustomElementRegistry', G.customElements], ['Storage', G.localStorage], ['Storage', G.sessionStorage]]) {
+    if (!G[n]) { const C = class {}; Object.defineProperty(C, 'name', { value: n }); G[n] = C; }
+    if (Object.getPrototypeOf(o) === Object.prototype) Object.setPrototypeOf(o, G[n].prototype);
+}
+G.Window = class Window {}; Object.defineProperty(G.Window, Symbol.hasInstance, { value: x => x === G });
+class DOMRectReadOnly { constructor(x = 0, y = 0, w = 0, h = 0) { Object.assign(this, { x, y, width: w, height: h }); } get left() { return Math.min(this.x, this.x + this.width); } get top() { return Math.min(this.y, this.y + this.height); } get right() { return Math.max(this.x, this.x + this.width); } get bottom() { return Math.max(this.y, this.y + this.height); }
+    toJSON() { return { x: this.x, y: this.y, width: this.width, height: this.height }; } static fromRect(r = {}) { return new this(r.x, r.y, r.width, r.height); } }
+class DOMPoint { constructor(x = 0, y = 0, z = 0, w = 1) { Object.assign(this, { x, y, z, w }); } static fromPoint(p = {}) { return new DOMPoint(p.x, p.y, p.z, p.w); } }
+def(G, { DOMRectReadOnly, DOMRect: class DOMRect extends DOMRectReadOnly {}, DOMPoint, DOMPointReadOnly: DOMPoint, HTMLFormControlsCollection: Array, HTMLOptionsCollection: Array, FileList: Array, StyleSheetList: Array, CSSRuleList: Array });
+for (const n of ['Attr', 'NamedNodeMap', 'DOMStringMap', 'DocumentType', 'CDATASection', 'ProcessingInstruction', 'Range', 'Selection', 'StyleSheet', 'CSSRule', 'CSSStyleRule', 'MediaQueryList', 'MutationRecord', 'IntersectionObserverEntry', 'PerformanceEntry', 'MessagePort', 'SVGAnimatedString', 'XMLHttpRequestUpload', 'XMLHttpRequestEventTarget', 'EvalError']) if (!G[n]) { const C = class {}; Object.defineProperty(C, 'name', { value: n }); G[n] = C; }
+if (!G.AggregateError) G.AggregateError = class AggregateError extends Error { constructor(e, m) { super(m); this.name = 'AggregateError'; this.errors = [...e]; } };
 
 // ---------- мережа: GET - куди дозволяє сервер (той самий сайт або CORS), POST - лише на свій сайт ----------
 const waiting = new Map(); let rid = 0;

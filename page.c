@@ -7,11 +7,11 @@
 #include "mem.h"
 
 #define MAX_SHEETS  24
-#define MAX_SCRIPTS 48
-#define MAX_IMAGES  240
-#define DOC_LIMIT   (64u * 1024 * 1024)
-#define JS_LIMIT    (160u * 1024 * 1024)
-#define IMG_LIMIT   (64u * 1024 * 1024)                      /* стиснуті файли картинок сторінки */
+#define MAX_SCRIPTS 96
+#define MAX_IMAGES  400
+#define DOC_LIMIT   (web_memory / 6)                         /* частки спільного запасу web_memory (layout.c) */
+#define JS_LIMIT    (web_memory * 5 / 12)
+#define IMG_LIMIT   (web_memory / 6)                         /* стиснуті файли картинок сторінки */
 
 struct sheet { struct sheet *next; char *url, *text; uint32_t n; };
 struct script { struct script *next; struct node *n; char *url; int late; };
@@ -32,7 +32,7 @@ struct web {
     struct cmd *cq, **cqt; const char *post;
     char *cookies;
     struct view *v;
-    uint32_t seen, scanned; int vw, vh, dirty, oom, state;     /* state: 0 завантаження, 1 DOM готовий, 2 усе завантажено */
+    uint32_t seen, scanned, ready_at; int vw, vh, dirty, oom, styled, cors, state;     /* styled: усі знайдені таблиці стилів уже завантажено; state: 0 завантаження, 1 DOM готовий, 2 усе завантажено */
     uint32_t last_layout, frame; int in_layout;
     struct node *hover;
     uint32_t fval;                                        /* хеш значення поля, коли воно отримало фокус */
@@ -280,7 +280,11 @@ static int run_fetch(struct web *w) {                        /* fetch() і XMLHt
     int st = 0, e = -1; char *t = 0; uint32_t n = 0;
     if (https(w->url) && !https(f->url)) complain(w, "Blocked insecure resource: ", f->url);
     else if (f->post && !same_origin(w->url, f->url)) complain(w, "POST to another site is not allowed: ", f->url);
-    else if (r && (e = w->h.get(w->h.u, f->url, f->post, r))) net_fail(w, f->url, e);
+    else if (r) {
+        w->cors = !same_origin(w->url, f->url);
+        if ((e = w->h.get(w->h.u, f->url, f->post, r))) net_fail(w, f->url, e);
+        w->cors = 0;
+    }
     if (!e) {
         int allowed = same_origin(w->url, r->url) || ks_eq(r->cors, "*") || (r->cors[0] && same_origin(r->cors, w->url));
         if (!allowed) complain(w, "Blocked by CORS policy: ", f->url);
@@ -645,25 +649,32 @@ static void refresh(struct web *w) {                         /* <meta http-equiv
         return;
     }
 }
+/* Подію load шлемо, коли завантажено все, але не пізніше ніж за LOAD_WAIT після готовності DOM: файли йдуть по одному,
+ * а чимало сайтів до цієї події закривають сторінку заставкою. Решта картинок з'явиться потім. */
+#define LOAD_WAIT 1500
+int web_cors(const struct web *w) { return w->cors; }
+int web_styled(const struct web *w) { return w->styled || w->oom; }
+static void finish(struct web *w) {
+    w->state = 2;
+    refresh(w);
+    if (w->js && !js_dead(w->js)) { js_event(w->js, 0, "readystatechange", 0, 0, 0, 0); js_event(w->js, 0, "load", 0, 0, 0, 0); }
+}
 int web_step(struct web *w) {
     if (trap_set(w->trap)) { w->oom = 1; return 0; }
     int js = w->js && !js_dead(w->js);
     if (load_sheet(w)) return 1;
+    w->styled = 1;
     if (js && run_script(w)) return 1;
     if (w->state == 0) {
-        w->state = 1;
+        w->state = 1; w->ready_at = w->h.ms(w->h.u);
         if (js) { js_event(w->js, 0, "readystatechange", 0, 0, 0, 0); js_event(w->js, 0, "DOMContentLoaded", 0, 0, 0, 0); }
         return 1;
     }
     if (js && run_fetch(w)) return 1;
     scan(w);
+    if (w->state == 1 && w->h.ms(w->h.u) - w->ready_at > LOAD_WAIT) { finish(w); return 1; }
     if (load_image(w)) return 1;
-    if (w->state == 1) {
-        w->state = 2;
-        refresh(w);
-        if (js) { js_event(w->js, 0, "readystatechange", 0, 0, 0, 0); js_event(w->js, 0, "load", 0, 0, 0, 0); }
-        return 1;
-    }
+    if (w->state == 1) { finish(w); return 1; }
     return 0;
 }
 struct web *web_open(const struct web_host *h, const struct http_resp *r, int vw, int vh, int js, uintptr_t stack) {

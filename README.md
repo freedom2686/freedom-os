@@ -13,7 +13,7 @@ a TCP/IP network stack and a simple web browser.
 - Memory: physical page allocator (`pmm.c`), heap allocator (`heap.c`), 4-level paging (`paging.c`)
 - Preemptive scheduler with kernel tasks and user (ring 3) processes (`sched.c`)
 - In-RAM file system with directories, files, copy/remove (`fs.c`, `fs.h`)
-- ATA/IDE disk driver (`ata.c`) with a simple on-disk persistence format (`persist.c`) — the file system can be saved to and loaded from a real/virtual disk
+- ATA/IDE disk driver with DMA (`ata.c`) with a simple on-disk persistence format (`persist.c`) — the file system can be saved to and loaded from a real/virtual disk
 - Ring 3 user programs with a syscall interface over `int 0x80` (`user/`)
 - A built-in interactive shell (type commands at the prompt after boot)
 - Graphical desktop (`gui`) with windows, right-click menus, files, notes, a calculator, a painting program and Ukrainian input — see below
@@ -36,7 +36,8 @@ The computer needs a 64-bit CPU and BIOS (or CSM) boot; on a 32-bit CPU the kern
 
 ```sh
 make            # builds freedom.bin (kernel) and all user/*.bin programs
-make run        # boots freedom.bin directly in QEMU with a 16 MB virtual disk (disk.img) and a network card
+make run        # boots freedom.bin directly in QEMU: 2 GB of RAM, a 1 GB virtual disk (disk.img), a network card
+make run MEM=4096 DISK=2048   # same with 4 GB of RAM and a 2 GB disk (sizes in megabytes)
 make run NIC=rtl8139   # same with another card: e1000 (default), e1000e, rtl8139
 make iso        # builds a bootable freedom.iso via GRUB
 make run-iso    # boots freedom.iso in QEMU
@@ -44,8 +45,8 @@ make test       # builds and runs the host-side unit tests (tests/*.c) with ASan
 make clean      # removes all build artifacts
 ```
 
-`make run` creates `disk.img` (16 MB, zero-filled) on first run and attaches
-it as an IDE drive. The file system stays purely in RAM until you `format`
+`make run` creates `disk.img` on first run and attaches it as an IDE drive. An
+existing smaller image is enlarged; its files are kept. The file system stays purely in RAM until you `format`
 and `sync` it to disk (see below) — nothing is written to `disk.img` unless
 you do that explicitly.
 
@@ -121,7 +122,7 @@ and take the rest of the line as their argument.
 | `ping <host>` | check whether a host answers |
 | `dns <host>` | look up the IP address of a name |
 | `web <url>` | print a web page as text (`http://` or `https://`) |
-| `get <url> <file>` | download a file (up to 256 KB, `http://` or `https://`) |
+| `get <url> <file>` | download a file (up to 16 MB, `http://` or `https://`) |
 | `wifi` | Wi-Fi state |
 | `wifi scan`, `wifi connect <name> [password]`, `wifi disconnect` | use a wireless network |
 | `wifi sim [off]` | turn the simulated radio and access points on or off |
@@ -136,11 +137,12 @@ Type `gui` in the shell. The **Freedom OS** button on the taskbar opens the menu
 | Program | What it does |
 |---|---|
 | **Браузер** | web browser, see the next section |
-| **Файли** | folders and files; double-click opens a text in Notes and a picture in Paint |
+| **Файли** | folders and files; double-click opens a text in Notes and a picture in Freedom Draw |
 | **Блокнот** | text editor; Ctrl+S saves |
 | **Калькулятор** | decimal arithmetic without binary rounding errors (0.1 + 0.2 is exactly 0.3), percent, up to 15 digits; works from the keyboard too |
-| **Малювальник** | 640x400 sheet: pencil, eraser, line, rectangle, ellipse, fill, 4 widths, 18 colours, 6 steps of undo (Ctrl+Z). Saves PNG to `/home/user`; opens PNG, JPEG, GIF, BMP, WebP and ICO |
-| **Вигляд** | desktop font (Fixel, Arsenal or Roboto) and one of four wallpapers; the choice is kept in `/home/user/.look` |
+| **Freedom Draw** | 640x400 sheet: pencil, eraser, line, rectangle, ellipse, fill, 4 widths, 18 colours, 6 steps of undo (Ctrl+Z). Saves PNG to `/home/user`; opens PNG, JPEG, GIF, BMP, WebP and ICO |
+| **Вигляд** | desktop font (Fixel, Arsenal or Roboto), one of four wallpapers and the screen resolution (800×600, 1024×768, 1280×720, 1280×1024, 1600×900, 1920×1080; switching needs QEMU or VirtualBox); the choice is kept in `/home/user/.look` |
+| **Дата й час** | clock and date, sync with the board clock (RTC) or an NTP server, 16 time zones with daylight saving; opens from the menu or by clicking the taskbar clock. Shell: `date [sync\|rtc]`, `tz [zone]`. The choice is kept in `/home/user/.clock` |
 
 The right mouse button opens a menu for whatever is under the pointer: the
 desktop, a window title, a taskbar button, a file, text, a drawing, a link.
@@ -148,8 +150,12 @@ Ctrl+C and Ctrl+V copy and paste text between the calculator, Notes and the
 address bar (in Notes, Ctrl+C copies the whole text: there is no selection yet).
 Alt+Shift switches between English and Ukrainian input.
 
-A file can be up to 256 KB. Files survive a reboot only if the disk has been
-formatted for Freedom OS (`format yes`).
+There can be up to 1024 files and folders, one file can be up to 64 MB, and all
+files together can take almost half of the disk (two copies are kept, so that a
+power failure never damages both). Files live in RAM while the system runs.
+They survive a reboot only if the disk has been formatted for Freedom OS
+(`format yes`). Notes opens only the first 4 KB of a file and refuses to save
+over a longer one.
 
 ## Browser
 
@@ -185,12 +191,14 @@ The fonts are cut-down copies of Roboto, Fixel, Arsenal and DejaVu Sans Mono;
 see `fonts/README.txt` for their licences.
 
 Not supported: video and sound, AVIF, web fonts and icon fonts, JavaScript
-modules (`import`/`export`), `<canvas>`, CSS animations (only their final state
+modules (`import`/`export`), `BigInt`, `<canvas>` (scripts may use a 2D context,
+but nothing is drawn), CSS animations (only their final state
 is shown), `:hover`, scrolling inside a page element, file uploads. Sites built
-entirely on modules stay partly empty. Limits per page: 4 MB per file, 240
-pictures, 48 scripts; a script that runs for 10 seconds without a pause is
-stopped, and so are all scripts of a page that runs out of memory. 512 MB of RAM
-is recommended for large sites.
+entirely on modules stay partly empty. Limits per page: 16 MB per file, 400
+pictures, 96 scripts; a script that runs for 10 seconds without a pause is
+stopped, and so are all scripts of a page that runs out of memory. A page may use
+up to three quarters of the kernel heap (at most 2.4 GB); 2 GB of RAM is
+recommended for large sites.
 
 **Security.** The browser runs inside the kernel (ring 0), so there is no
 sandbox: a memory bug in the page, picture or script code could be used by a
@@ -302,9 +310,10 @@ Addresses are virtual; the kernel maps RAM one to one, so there they equal physi
 | Address | Contents |
 |---|---|
 | `0` | not mapped (catches null pointers) |
-| `0x100000` (1 MB) | kernel, then the page bitmap and the kernel heap (half of the free memory, up to 512 MB) |
-| up to 3 GB | the rest of RAM (memory above 3 GB is not used) |
+| `0x100000` (1 MB) | kernel, then the page bitmap and the kernel heap (almost all free memory) |
+| end of RAM, up to 3 GB | 8–64 MB of pages for page tables and user programs |
 | 3–4 GB | device memory: framebuffer, network card |
+| 4 GB – 128 GB | second part of the kernel heap, if the computer has that much RAM |
 | `0x8000000000` (512 GB) | user program: code and data, 16 KB stack at the top of a 4 MB window |
 
 Everything below 512 GB is ring 0 only and shared by all address spaces; each process has its own entry in the
@@ -317,7 +326,8 @@ boot.s, isr.s, progs.s   assembly: boot entry, interrupt stubs, embedded user bi
 kernel.c                 shell, drivers glue, command dispatch
 sched.c / sched.h        task scheduler, process management, syscalls
 fs.c / fs.h              in-RAM file system
-ata.c / ata.h            IDE/ATA disk driver
+ata.c / ata.h            IDE/ATA disk driver (DMA, with a slow fallback)
+clock.c, clockui.c       system time, NTP, time zones; the date and time window
 persist.c / persist.h    on-disk persistence format for the file system
 pmm.c, heap.c, paging.c  physical memory, heap, and virtual memory
 mem.h                    shared memory/paging declarations

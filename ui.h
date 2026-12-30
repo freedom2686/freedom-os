@@ -27,7 +27,7 @@ void ui_button(int x, int y, int w, int h, const char *s, int kind, int enabled)
 void ui_input(int x, int y, int w, int h, const char *s, int focus);      /* поле вводу з курсором у кінці */
 void ui_blit(int x, int y, const struct bitmap *b);
 
-enum { IC_TERM, IC_FILES, IC_NOTES, IC_BROWSER, IC_NET, IC_ABOUT, IC_CALC, IC_PAINT, IC_LOOK, IC_POWER, IC_LOGO, IC_FOLDER, IC_FILE, IC_IMAGE,
+enum { IC_TERM, IC_FILES, IC_NOTES, IC_BROWSER, IC_NET, IC_ABOUT, IC_CALC, IC_PAINT, IC_LOOK, IC_CLOCK, IC_POWER, IC_LOGO, IC_FOLDER, IC_FILE, IC_IMAGE,
        IC_PEN, IC_ERASER, IC_LINE, IC_RECT, IC_OVAL, IC_FILL, IC_COUNT };
 void ui_icon(int id, int x, int y, int size);
 enum { CUR_ARROW, CUR_H, CUR_V, CUR_D1, CUR_D2, CUR_HAND, CUR_TEXT, CUR_CROSS, CUR_COUNT };

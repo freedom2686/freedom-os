@@ -135,6 +135,10 @@ static int srv_send(const uint8_t *f, uint32_t n) {
         *x++ = 255;
         put16(u, 67); put16(u + 2, 68); put16(u + 4, 308); l4sum(o, SIP, 17, 308, 6);
         ip_to_client(SIP, 17, o, 308);
+    } else if (get16(p + 2) == 123) {                     /* луна: повертає запит */
+        static uint8_t o[600]; uint8_t *u = o + 34; uint32_t k = get16(p + 4) - 8;
+        memcpy(u + 8, p + 8, k); put16(u, 123); put16(u + 2, get16(p)); put16(u + 4, k + 8); l4sum(o, SIP, 17, k + 8, 6);
+        ip_to_client(SIP, 17, o, k + 8);
     } else if (get16(p + 2) == 53) {                      /* CNAME + A; "nx..." - немає такого */
         uint32_t ql = n - 42;
         memcpy(d, p + 8, ql); d[2] = 0x81; d[3] = d[13] == 'n' ? 0x83 : 0x80;
@@ -215,7 +219,11 @@ int main(void) {
     CHECK(net_ping(SIP, &ms, 0) == 0 && ms < 99);
     CHECK(net_resolve("www.Example.com", &ip, 0) == 0 && ip == SIP);
     CHECK(net_resolve("nx.example", &ip, 0) == NET_EDNS && net_resolve("bad name", &ip, 0) == NET_EDNS && net_resolve("a..b", &ip, 0) == NET_EDNS);
-    printf("dhcp, arp, icmp, dns ok\n");
+    { uint8_t req[48], ans[64]; memset(req, 0x5A, sizeof req);
+      CHECK(net_udp_query(SIP, 123, req, 48, ans, sizeof ans, 200) == 48 && !memcmp(req, ans, 48));
+      CHECK(net_udp_query(SIP, 123, req, 48, ans, 10, 200) == 10);
+      CHECK(net_udp_query(SIP, 124, req, 48, ans, sizeof ans, 200) == NET_ETIMEOUT); }
+    printf("dhcp, arp, icmp, dns, udp ok\n");
     CHECK(tcp_open(SIP, 81, 0) == NET_EREFUSED);
     CHECK(fetch(0) == 0 && fetch(1) == 0);
     CHECK(max_inflight > 20000 && max_inflight <= 65535);
