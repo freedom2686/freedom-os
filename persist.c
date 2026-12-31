@@ -56,6 +56,8 @@ int persist_attach(const struct blockdev *dev) {
     return PST_OK;
 }
 
+void persist_detach(void) { bd = 0; ready = 0; }
+
 static int hdr_valid(const struct superblock *sb) {
     if (sb->magic != SB_MAGIC || sb->length < 4) return 0;
     if (sb->version == SB_VERSION) return sb->length <= PERSIST_SLOT_SECTORS * 512u;
@@ -138,12 +140,12 @@ int persist_sync(void) {
     return r;
 }
 
-int persist_format(void) {
+int persist_format(uint32_t after) {
     if (!bd) return PST_ENODEV;
     uint8_t zero[512];
     for (int i = 0; i < 512; i++) zero[i] = 0;
     if (bd->write(0, 1, zero) != 0 || bd->write(1, 1, zero) != 0) return PST_EIO;
-    ready = 1; active = 1; seq = 0;
+    ready = 1; active = 1; seq = after;
     int r = persist_sync();                                            /* перший знімок піде в слот 0 */
     if (r != PST_OK) ready = 0;
     return r;

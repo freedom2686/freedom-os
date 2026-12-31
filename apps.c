@@ -5,7 +5,7 @@
 #include "png.h"
 #include "raster.h"
 #include "browser.h"                                    /* коди GK_* */
-#include "fs.h"
+#include "vfs.h"
 #include "klib.h"
 #include "mem.h"
 
@@ -61,7 +61,7 @@ enum { T_PEN, T_ERASE, T_LINE, T_RECT, T_OVAL, T_FILL, TOOLS };
 static uint32_t *sheet, *undo[UNDO];                         /* undo[0] - найсвіжіша копія */
 static uint8_t *mask;                                        /* найбільше покриття пікселя від початку дії: стики відрізків не темнішають */
 static int nundo, tool, width = 1, color, dirty, hold, sx, sy, px, py, shown[4];      /* hold: кнопку натиснуто над аркушем; shown - ділянка попереднього контуру фігури */
-static char dpath[FS_PATH_MAX], note[64]; static int bad;
+static char dpath[VPATH_MAX], note[64]; static int bad;
 static const uint8_t radius[4] = { 1, 3, 6, 12 };
 static const uint32_t pal[18] = { 0x111827, 0x6B7280, 0xD1D5DB, 0xFFFFFF, 0x7F1D1D, 0xEF4444, 0xF97316, 0xFACC15, 0x84CC16, 0x16A34A, 0x14B8A6, 0x38BDF8, 0x2563EB, 0x1E3A8A, 0x8B5CF6, 0xEC4899, 0xFDBA74, 0x92400E };
 #define BAR 48                                               /* панель інструментів */
@@ -89,11 +89,8 @@ int draw_open(const char *path) {
     for (size_t i = 0; i < PIX; i++) sheet[i] = 0xFFFFFF;
     dpath[0] = 0; note[0] = 0; dirty = 0; tool = T_PEN;
     if (!path) return 0;
-    const struct fs_node *n = fs_get(fs_resolve(0, path));
-    uint8_t *d = 0; uint32_t len = 0;
-    uint32_t f = irq_save();                                 /* файл міг би змінити термінал, поки розпаковуємо */
-    if (n && n->type == FS_FILE && n->size && (d = kmalloc(n->size))) memcpy(d, n->data, len = n->size);
-    irq_restore(f);
+    uint8_t *d; uint32_t len;
+    if (vfs_load(path, &d, &len, FS_MAX_FILE)) d = 0;
     struct image *im = d ? kmalloc(sizeof *im) : 0;
     if (im && !img_decode(d, len, 0, 0, im)) {
         int w = im->fr[0]->w, h = im->fr[0]->h;
@@ -107,7 +104,7 @@ int draw_open(const char *path) {
         bm_unref(b); img_free(im);
         ks_cpy(dpath, path, sizeof dpath);
         uint32_t l = (uint32_t)strlen(dpath);                /* зберігаємо лише в PNG: для інших форматів - новий файл */
-        if (l < 4 || !ks_ieqn(dpath + l - 4, ".png", 4) || im->w > DRAW_W || im->h > DRAW_H) dpath[0] = 0;
+        if (l < 4 || !ks_ieqn(dpath + l - 4, ".png", 4) || im->w > DRAW_W || im->h > DRAW_H || vfs_ro(path)) dpath[0] = 0;      /* і якщо в оригінал писати не можна (NTFS) */
     } else say("Не вдалося відкрити картинку", 1);
     kfree(im); kfree(d);
     return 0;
@@ -119,9 +116,10 @@ static void save(void) {
     if (!p) { say("Не вистачає пам'яті", 1); return; }
     if (!dpath[0]) for (uint32_t i = 1; i < 100; i++) {
         ks_cpy(dpath, "/home/user/малюнок-", sizeof dpath); ks_catu(dpath, i, sizeof dpath); ks_cat(dpath, ".png", sizeof dpath);
-        if (fs_resolve(0, dpath) < 0) break;
+        struct vstat st;
+        if (vfs_stat(dpath, &st)) break;
     }
-    int e = n > FS_MAX_FILE ? FS_ENOSPC : fs_write_path(0, dpath, p, n, 0);
+    int e = n > FS_MAX_FILE ? FS_ENOSPC : vfs_save(dpath, p, n, 0);
     kfree(p);
     if (e < 0) { say(n > FS_MAX_FILE ? "Малюнок завеликий для файлу" : "Не вдалося зберегти", 1); return; }
     dirty = 0; say("Збережено", 0);

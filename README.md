@@ -14,6 +14,7 @@ a TCP/IP network stack and a simple web browser.
 - Preemptive scheduler with kernel tasks and user (ring 3) processes (`sched.c`)
 - In-RAM file system with directories, files, copy/remove (`fs.c`, `fs.h`)
 - ATA/IDE disk driver with DMA (`ata.c`) with a simple on-disk persistence format (`persist.c`) — the file system can be saved to and loaded from a real/virtual disk
+- GPT and MBR partition tables, FAT32 (read and write) and NTFS (read-only) volumes on up to four IDE disks — see below
 - Ring 3 user programs with a syscall interface over `int 0x80` (`user/`)
 - A built-in interactive shell (type commands at the prompt after boot)
 - Graphical desktop (`gui`) with windows, right-click menus, files, notes, a calculator, a painting program and Ukrainian input — see below
@@ -38,6 +39,7 @@ The computer needs a 64-bit CPU and BIOS (or CSM) boot; on a 32-bit CPU the kern
 make            # builds freedom.bin (kernel) and all user/*.bin programs
 make run        # boots freedom.bin directly in QEMU: 2 GB of RAM, a 1 GB virtual disk (disk.img), a network card
 make run MEM=4096 DISK=2048   # same with 4 GB of RAM and a 2 GB disk (sizes in megabytes)
+make run HDB=other.img # attach a second disk; add HDBFMT=vhdx or vpc for a Windows VHDX/VHD file
 make run NIC=rtl8139   # same with another card: e1000 (default), e1000e, rtl8139
 make iso        # builds a bootable freedom.iso via GRUB
 make run-iso    # boots freedom.iso in QEMU
@@ -53,14 +55,14 @@ you do that explicitly.
 ## Using the shell
 
 After boot you get a prompt. Type `help` for a summary, or `help fs` /
-`help mem` / `help prog` for the topics below. Commands are case-sensitive
+`help disk` / `help mem` / `help prog` for the topics below. Commands are case-sensitive
 and take the rest of the line as their argument.
 
 ### General
 
 | Command | Description |
 |---|---|
-| `help [fs\|mem\|prog\|net]` | show command help (overall or by topic) |
+| `help [fs\|disk\|mem\|prog\|net]` | show command help (overall or by topic) |
 | `clear` | clear the screen |
 | `echo <text>` | print text |
 | `color <0-F>` | change the text color (hex nibble) |
@@ -104,13 +106,25 @@ and take the rest of the line as their argument.
 | `touch <path>` | create an empty file |
 | `cat <file>` | print a file's contents |
 | `echo <text> > <file>` | write text to a file (`>>` appends instead of overwriting) |
-| `cp <src> <dst>` | copy a file |
+| `cp [-r] <src> <dst>` | copy a file or (`-r`) a folder; names with spaces go in quotes |
 | `rm [-r] <path>` | remove a file or folder (`-r`: folder together with its contents) |
 | `tree` | print the whole file system tree |
-| `df` | file system usage statistics |
+| `df` | used and free space, in RAM and on every open partition |
 | `disk` | disk/storage status (model, size, whether it's formatted) |
 | `sync` | save the in-RAM file system to disk immediately (also happens automatically) |
-| `format yes` | initialize the attached disk as a Freedom OS volume (**erases it**) |
+| `format yes` | turn the whole first disk into a Freedom OS volume (**erases it**); refuses if the disk has partitions or a foreign file system |
+
+### Disks and partitions
+
+| Command | Description |
+|---|---|
+| `disks` | list disks, partitions and what is on them |
+| `part <disk> new gpt\|mbr yes` | create an empty partition table (**erases the whole disk**) |
+| `part <disk> add <MB\|all> [fat32\|freedom\|linux\|ntfs] [name]` | add a partition in free space |
+| `part <disk> del <number> yes` | delete a partition |
+| `mkfs fat32\|freedom <partition> [label] yes` | format a partition (**erases it**) |
+
+Without the final `yes` these commands only say what would be erased.
 
 ### Network
 
@@ -141,11 +155,14 @@ Type `gui` in the shell. The **Freedom OS** button on the taskbar opens the menu
 | **Блокнот** | text editor; Ctrl+S saves |
 | **Калькулятор** | decimal arithmetic without binary rounding errors (0.1 + 0.2 is exactly 0.3), percent, up to 15 digits; works from the keyboard too |
 | **Freedom Draw** | 640x400 sheet: pencil, eraser, line, rectangle, ellipse, fill, 4 widths, 18 colours, 6 steps of undo (Ctrl+Z). Saves PNG to `/home/user`; opens PNG, JPEG, GIF, BMP, WebP and ICO |
+| **Диски** | disks and their partitions: a map, free space, creating, formatting and deleting partitions, new GPT or MBR tables. Everything that erases data asks first |
 | **Вигляд** | desktop font (Fixel, Arsenal or Roboto), one of four wallpapers and the screen resolution (800×600, 1024×768, 1280×720, 1280×1024, 1600×900, 1920×1080; switching needs QEMU or VirtualBox); the choice is kept in `/home/user/.look` |
 | **Дата й час** | clock and date, sync with the board clock (RTC) or an NTP server, 16 time zones with daylight saving; opens from the menu or by clicking the taskbar clock. Shell: `date [sync\|rtc]`, `tz [zone]`. The choice is kept in `/home/user/.clock` |
 
 The right mouse button opens a menu for whatever is under the pointer: the
 desktop, a window title, a taskbar button, a file, text, a drawing, a link.
+In **Файли**, Ctrl+C and Ctrl+V (or the menu) copy files and folders, also between
+disks; copying runs in the background and Esc cancels it. Elsewhere
 Ctrl+C and Ctrl+V copy and paste text between the calculator, Notes and the
 address bar (in Notes, Ctrl+C copies the whole text: there is no selection yet).
 Alt+Shift switches between English and Ukrainian input.
@@ -154,8 +171,48 @@ There can be up to 1024 files and folders, one file can be up to 64 MB, and all
 files together can take almost half of the disk (two copies are kept, so that a
 power failure never damages both). Files live in RAM while the system runs.
 They survive a reboot only if the disk has been formatted for Freedom OS
-(`format yes`). Notes opens only the first 4 KB of a file and refuses to save
+(`format yes`) or has a Freedom OS partition. Notes opens only the first 4 KB of a file and refuses to save
 over a longer one.
+
+## Disks, partitions, FAT32 and NTFS
+
+Disks are named `hda`–`hdd`, partitions `hda1`, `hda2`... FAT and NTFS partitions
+open by themselves at boot in `/mnt/hda1` and so on; the file commands, Файли,
+Notes and Freedom Draw work with them. Programs from `/bin` see only the files in RAM.
+
+| | Read | Write | Create |
+|---|---|---|---|
+| GPT, MBR (with logical partitions) | yes | yes | yes |
+| FAT32, FAT16, FAT12 | yes | yes | yes (FAT32; FAT16 for partitions under 33 MB) |
+| NTFS | yes | **no** | no |
+| exFAT, ext4, BitLocker... | recognised only | no | no |
+
+**NTFS is read-only on purpose.** Changing it safely means keeping its journal,
+indexes and security data consistent; a mistake there would destroy somebody's
+Windows disk. To move files to Windows, use a FAT32 partition. Compressed and
+sparse NTFS files can be read; encrypted (EFS) and cloud-only (OneDrive) files,
+symbolic links and files packed with `compact /exe` cannot.
+
+A damaged main GPT is replaced by its backup copy from the end of the disk, and
+the next change repairs both. On FAT, a file being replaced keeps its old
+contents until the new ones are completely written.
+
+To keep your own files on a partitioned disk, make a partition for them:
+
+```
+part hda new gpt yes          (erases hda!)
+part hda add 1000 freedom
+mkfs freedom hda1 yes
+part hda add all fat32
+mkfs fat32 hda2 DATA yes
+```
+
+If several Freedom OS volumes are found at boot, the most recently saved one is used.
+
+Only IDE (ATA) disks are supported: no SATA in AHCI mode, NVMe or USB sticks. In a virtual machine
+attach disk images as IDE. Try this on images or copies, not on your only
+copy of important data: the code is tested (`tests/test_disk.c` cuts the power in
+the middle of writes and mounts thousands of damaged volumes) but young.
 
 ## Browser
 
@@ -326,7 +383,11 @@ boot.s, isr.s, progs.s   assembly: boot entry, interrupt stubs, embedded user bi
 kernel.c                 shell, drivers glue, command dispatch
 sched.c / sched.h        task scheduler, process management, syscalls
 fs.c / fs.h              in-RAM file system
-ata.c / ata.h            IDE/ATA disk driver (DMA, with a slow fallback)
+ata.c / ata.h            IDE/ATA disk driver (four disks, LBA48, DMA with a slow fallback)
+blk.c, part.c            sector access with a cache; GPT and MBR partition tables
+fat.c, ntfs.c, vol.h     FAT12/16/32 and NTFS (read-only) drivers and their common interface
+vfs.c / vfs.h            one set of paths for files in RAM and on partitions; copying
+disk.c, diskui.c         disks, mounting, partition actions; the Диски window
 clock.c, clockui.c       system time, NTP, time zones; the date and time window
 persist.c / persist.h    on-disk persistence format for the file system
 pmm.c, heap.c, paging.c  physical memory, heap, and virtual memory

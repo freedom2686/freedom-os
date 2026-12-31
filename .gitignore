@@ -29,6 +29,7 @@ tests/test_text
 tests/test_paint
 tests/test_calc
 tests/test_clock
+tests/test_disk
 
 # JetBrains IDE
 .idea/

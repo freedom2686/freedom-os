@@ -220,6 +220,13 @@ const char *fs_strerror(int e) {
     case FS_ENOTEMPTY: return "Directory not empty";
     case FS_EBUSY: return "Directory in use (cd out first)";
     case FS_EPERM: return "Permission denied (/bin is read-only)";
+    case FS_EIO: return "Disk read or write error";
+    case FS_EROFS: return "Read-only (NTFS volumes and protected files can't be changed)";
+    case FS_ENOTSUP: return "Not supported (link, encrypted or cloud file, unknown file system)";
+    case FS_ECORRUPT: return "The file system is damaged";
+    case FS_ETOOBIG: return "File is too big";
+    case FS_ENOMEM: return "Out of memory";
+    case FS_EINTR: return "Cancelled";
     default: return "Unknown error";
     }
 }
@@ -267,17 +274,21 @@ int fs_copy(int cwd, const char *src, const char *dst) {
 }
 
 /* ---- знімок дерева для диска ----
- * Формат: магія, кількість записів, записи вузлів по 40 байт, далі вміст файлів підряд за порядком вузлів.
- * Старий формат FFS1 (до 1.8): без кількості, записів завжди 64 - його досі читаємо. */
+ * Формат FFS3: магія, кількість записів, записи вузлів (12 байт + ім'я), далі вміст файлів підряд за порядком вузлів.
+ * Старі формати досі читаємо: FFS2 (1.7) - імена до 27 байт; FFS1 - ще й без кількості, записів завжди 64. */
 struct disk_node {
     uint8_t type, pad[3];
     int32_t parent;
     uint32_t size;
-    char name[FS_NAME_MAX + 1];
+    char name[];
 };
-#define FS_IMG_MAGIC 0x32534646u         /* "FFS2" */
-#define FS_IMG_OLD   0x31534646u         /* "FFS1" */
-#define FS_IMG_HDR(count) (8u + (count) * (uint32_t)sizeof(struct disk_node))
+#define REC(name) (12u + (name))
+#define FS_IMG_MAGIC 0x33534646u         /* "FFS3" */
+#define FS_IMG_OLD2  0x32534646u
+#define FS_IMG_OLD   0x31534646u
+#define OLD_NAME     28u
+#define FS_IMG_HDR(count) (8u + (count) * REC(FS_NAME_MAX + 1u))
+#define NODE(base, i, rec) ((struct disk_node *)(uintptr_t)((base) + (uint32_t)(i) * (rec)))
 
 uint32_t fs_generation(void) { return gen; }
 
@@ -293,15 +304,15 @@ uint8_t *fs_snapshot(uint32_t *len, uint32_t align) {
     if (!b) { irq_restore(f); return 0; }
     memset(b, 0, FS_IMG_HDR((uint32_t)cnt)); memset(b + n, 0, total - n);
     *(uint32_t *)b = FS_IMG_MAGIC; ((uint32_t *)b)[1] = (uint32_t)cnt;
-    struct disk_node *dn = (struct disk_node *)(b + 8);
     uint8_t *d = b + FS_IMG_HDR((uint32_t)cnt);
     for (int i = 0; i < cnt; i++) {
         if (!nodes[i].type) continue;
-        dn[i].type = nodes[i].type;
-        dn[i].parent = nodes[i].parent;
-        dn[i].size = nodes[i].type == FS_FILE ? nodes[i].size : 0;
-        for (int k = 0; k < FS_NAME_MAX + 1; k++) dn[i].name[k] = nodes[i].name[k];
-        if (dn[i].size) { memcpy(d, nodes[i].data, dn[i].size); d += dn[i].size; }
+        struct disk_node *q = NODE(b + 8, i, REC(FS_NAME_MAX + 1u));
+        q->type = nodes[i].type;
+        q->parent = nodes[i].parent;
+        q->size = nodes[i].type == FS_FILE ? nodes[i].size : 0;
+        memcpy(q->name, nodes[i].name, FS_NAME_MAX + 1);
+        if (q->size) { memcpy(d, nodes[i].data, q->size); d += q->size; }
     }
     *len = n;
     irq_restore(f);
@@ -312,50 +323,53 @@ static struct fs_node tmp_nodes[FS_MAX_NODES];
 
 int fs_restore(const uint8_t *b, uint32_t len) {
     if (len < 8) return FS_EINVAL;
-    int old = *(const uint32_t *)b == FS_IMG_OLD;
-    uint32_t cnt32 = old ? 64 : ((const uint32_t *)b)[1], hdr = FS_IMG_HDR(cnt32) - (old ? 4 : 0);
-    if ((!old && *(const uint32_t *)b != FS_IMG_MAGIC) || cnt32 < 1 || cnt32 > FS_MAX_NODES || len < hdr) return FS_EINVAL;
+    uint32_t magic = *(const uint32_t *)b, old = magic == FS_IMG_OLD, nm = magic == FS_IMG_MAGIC ? FS_NAME_MAX + 1u : OLD_NAME, rec = REC(nm);
+    uint32_t cnt32 = old ? 64 : ((const uint32_t *)b)[1];
+    if ((!old && magic != FS_IMG_OLD2 && magic != FS_IMG_MAGIC) || cnt32 < 1 || cnt32 > FS_MAX_NODES) return FS_EINVAL;
+    uint32_t hdr = (old ? 4 : 8) + cnt32 * rec;
+    if (len < hdr) return FS_EINVAL;
     const int cnt = (int)cnt32;
-    const struct disk_node *dn = (const struct disk_node *)(b + (old ? 4 : 8));
+    const uint8_t *recs = b + (old ? 4 : 8);
+#define dn(i) (*NODE(recs, i, rec))
     uint64_t need = hdr;
     for (int i = 0; i < cnt; i++) {                          /* 1) перевірка цілісності образу */
-        int t = dn[i].type;
+        int t = dn(i).type;
         if (t > FS_DIR) return FS_EINVAL;
         if (!t) continue;
-        if (dn[i].size > FS_MAX_FILE || (t == FS_DIR && dn[i].size)) return FS_EINVAL;
-        if (i == 0) { if (t != FS_DIR || dn[0].parent != 0) return FS_EINVAL; }
+        if (dn(i).size > FS_MAX_FILE || (t == FS_DIR && dn(i).size)) return FS_EINVAL;
+        if (i == 0) { if (t != FS_DIR || dn(0).parent != 0) return FS_EINVAL; }
         else {
-            int p = dn[i].parent;
-            if (p < 0 || p >= cnt || p == i || dn[p].type != FS_DIR) return FS_EINVAL;
+            int p = dn(i).parent;
+            if (p < 0 || p >= cnt || p == i || dn(p).type != FS_DIR) return FS_EINVAL;
         }
         int ok = 0;
-        for (int k = 0; k < FS_NAME_MAX + 1; k++) if (!dn[i].name[k]) { ok = 1; break; }
+        for (uint32_t k = 0; k < nm; k++) if (!dn(i).name[k]) { ok = 1; break; }
         if (!ok) return FS_EINVAL;
-        need += dn[i].size;
+        need += dn(i).size;
     }
-    if (dn[0].type != FS_DIR || need > len) return FS_EINVAL;
+    if (dn(0).type != FS_DIR || need > len) return FS_EINVAL;
     for (int i = 1; i < cnt; i++) {                          /* жодних циклів у дереві */
-        if (!dn[i].type) continue;
+        if (!dn(i).type) continue;
         int p = i, steps = 0;
-        while (p != 0) { p = dn[p].parent; if (++steps > cnt) return FS_EINVAL; }
+        while (p != 0) { p = dn(p).parent; if (++steps > cnt) return FS_EINVAL; }
     }
     const uint8_t *d = b + hdr;                              /* 2) будуємо нове дерево окремо */
     for (int i = 0; i < FS_MAX_NODES; i++) {
         struct fs_node *n = &tmp_nodes[i];
         n->type = 0; n->data = 0; n->size = n->cap = 0; n->parent = 0; n->name[0] = 0;
-        if (i >= cnt || !dn[i].type) continue;
-        n->type = (uint8_t)dn[i].type; n->parent = dn[i].parent;
-        for (int k = 0; k < FS_NAME_MAX + 1; k++) n->name[k] = dn[i].name[k];
-        if (dn[i].type == FS_FILE && dn[i].size) {
-            uint32_t cap = (dn[i].size + 63u) & ~63u;
+        if (i >= cnt || !dn(i).type) continue;
+        n->type = (uint8_t)dn(i).type; n->parent = dn(i).parent;
+        memset(n->name, 0, sizeof n->name); memcpy(n->name, dn(i).name, nm);
+        if (dn(i).type == FS_FILE && dn(i).size) {
+            uint32_t cap = (dn(i).size + 63u) & ~63u;
             n->data = kmalloc(cap);
             if (!n->data) {
                 for (int j = 0; j < i; j++) if (tmp_nodes[j].data) kfree(tmp_nodes[j].data);
                 return FS_ENOSPC;
             }
-            memcpy(n->data, d, dn[i].size);
-            n->size = dn[i].size; n->cap = cap;
-            d += dn[i].size;
+            memcpy(n->data, d, dn(i).size);
+            n->size = dn(i).size; n->cap = cap;
+            d += dn(i).size;
         }
     }
     uint32_t f = irq_save();                                 /* 3) підміна: старе звільняємо */
@@ -368,6 +382,7 @@ int fs_restore(const uint8_t *b, uint32_t len) {
     irq_restore(f);
     return 0;
 }
+#undef dn
 int fs_remove_tree(int cwd, const char *path, int cwd_now) {
     uint32_t f = irq_save(); int r = remove_tree_impl(cwd, path, cwd_now); if (r >= 0) gen++; irq_restore(f); return r;
 }

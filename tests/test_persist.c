@@ -58,7 +58,7 @@ int main(void) {
     char *big = malloc(60000);
     for (int i = 0; i < 60000; i++) big[i] = (char)('a' + i % 26);
     CHECK(fs_write_path(0, "/big", big, 60000, 0) == 0);
-    CHECK(persist_format() == PST_OK && persist_ready() && persist_seq() == 1);
+    CHECK(persist_format(0) == PST_OK && persist_ready() && persist_seq() == 1);
 
     put("/d/a.txt", "BBBB"); CHECK(persist_sync() == PST_OK);
     put("/d/a.txt", "CCCC"); CHECK(persist_sync() == PST_OK && persist_seq() == 3);
@@ -116,7 +116,7 @@ int main(void) {
     /* диск версії 1 "збільшили": знімок читається, перший запис переходить на нову розмітку, аварія при цьому не страшна */
     disk = realloc(disk, (size_t)300000 * 512); memset(disk + (size_t)nsect * 512, 0, (size_t)(300000 - nsect) * 512);
     memset(disk, 0, 1024); fs_init(); put("/old", "OLD"); CHECK(fs_write_path(0, "/big", big, 60000, 0) == 0);
-    CHECK(persist_attach(&bd) == PST_OK && persist_capacity() == PERSIST_SLOT_SECTORS && persist_format() == PST_OK);
+    CHECK(persist_attach(&bd) == PST_OK && persist_capacity() == PERSIST_SLOT_SECTORS && persist_format(0) == PST_OK);
     put("/old", "OLD2"); CHECK(persist_sync() == PST_OK);
     nsect = 300000; bd.sectors = nsect; reboot();
     CHECK(persist_attach(&bd) == PST_OK && persist_capacity() > 140000);

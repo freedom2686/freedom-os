@@ -24,7 +24,7 @@ int main(void) {
     CHECK(fs_create(0, "/zz/x", FS_FILE) == FS_ENOENT);
     CHECK(fs_create(0, "/a/", FS_DIR) == FS_EEXIST);
     CHECK(fs_create(0, "/a/..", FS_DIR) == FS_EINVAL);
-    CHECK(fs_create(0, "/0123456789012345678901234567890", FS_FILE) == FS_EINVAL);
+    { char l[140] = "/"; memset(l + 1, 'n', 128); CHECK(fs_create(0, l, FS_FILE) == FS_EINVAL); l[128] = 0; int q = fs_create(0, l, FS_FILE); CHECK(q > 0 && strlen(fs_get(q)->name) == 127 && fs_remove(0, l, 0) == 0); }
 
     CHECK(fs_write_path(0, "/a/f.txt", "hello", 5, 0) == 0);
     CHECK(fs_write_path(a, "f.txt", " world", 6, 1) == 0);

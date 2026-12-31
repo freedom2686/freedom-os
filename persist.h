@@ -20,8 +20,9 @@ struct blockdev {
 enum { PST_OK = 0, PST_ENODEV = -1, PST_ENOFMT = -2, PST_EIO = -3, PST_ESIZE = -4, PST_ENOMEM = -5, PST_ETOOBIG = -6 };
 
 int  persist_attach(const struct blockdev *bd);   /* PST_ESIZE, якщо диск замалий */
+void persist_detach(void);                        /* забути пристрій: файли далі живуть лише в пам'яті */
 int  persist_mount(void);                         /* знайти найновіший справний слот і завантажити файли */
-int  persist_format(void);                        /* ЗНИЩУЄ вміст початку диска і записує поточні файли */
+int  persist_format(uint32_t after);              /* ЗНИЩУЄ вміст початку диска і записує поточні файли; номери версій - від after + 1 */
 int  persist_sync(void);                          /* записати знімок у неактивний слот, потім "закомітити" */
 int  persist_ready(void);                         /* томи підключено, можна зберігати */
 uint32_t persist_seq(void);

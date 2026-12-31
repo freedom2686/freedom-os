@@ -3,8 +3,8 @@
 #include <stdint.h>
 
 #define FS_MAX_NODES 1024
-#define FS_NAME_MAX  27
-#define FS_PATH_MAX  128
+#define FS_NAME_MAX  127                 /* байтів UTF-8: 63 українські літери */
+#define FS_PATH_MAX  512
 #define FS_MAX_FILE  (64u << 20)
 #define FS_FILE 1
 #define FS_DIR  2
@@ -18,6 +18,14 @@
 #define FS_ENOTEMPTY (-7)
 #define FS_EBUSY     (-8)
 #define FS_EPERM     (-9)   /* спроба змінити захищений каталог /bin */
+/* далі - лише для розділів дисків (vfs.h) */
+#define FS_EIO       (-10)
+#define FS_EROFS     (-11)  /* том або файл лише для читання */
+#define FS_ENOTSUP   (-12)  /* невідома файлова система; посилання; зашифрований файл */
+#define FS_ECORRUPT  (-13)
+#define FS_ETOOBIG   (-14)
+#define FS_ENOMEM    (-15)
+#define FS_EINTR     (-16)  /* перервано людиною */
 
 struct fs_node {
     char name[FS_NAME_MAX + 1];

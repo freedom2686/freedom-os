@@ -12,6 +12,7 @@ OBJS  = boot.o isr.o kernel.o pmm.o heap.o paging.o sched.o fs.o progs.o ata.o p
         klib.o pci.o e1000.o rtl8139.o crypto.o wifi.o wifi_sim.o net.o http.o html.o browser.o netui.o \
         bignum.o p256.o x25519.o rsa.o asn1.o x509.o roots.o rtc.o tls.o url.o cookie.o inflate.o img.o webp.o \
         raster.o text.o fonts.o svg.o paint.o ui.o apps.o calc.o png.o clock.o clockui.o \
+        blk.o part.o fat.o ntfs.o vfs.o disk.o diskui.o \
         pool.o dom.o css.o layout.o page.o js.o jsparse.o jslib.o jsregex.o jsdom.o jsprelude.o
 HDRS  = $(wildcard *.h)
 UBINS = user/hello.bin user/count.bin user/spin.bin user/evil.bin user/priv.bin user/cat.bin user/ls.bin user/notes.bin user/badptr.bin
@@ -62,7 +63,10 @@ NIC    = e1000
 # Пам'ять і диск віртуального комп'ютера в мегабайтах: make run MEM=4096 DISK=2048
 MEM    = 2048
 DISK   = 1024
-QEMU   = qemu-system-x86_64 -accel kvm -accel tcg -m $(MEM) -nic user,model=$(NIC)
+QEMU   = qemu-system-x86_64 -accel kvm -accel tcg -m $(MEM) -nic user,model=$(NIC) $(if $(HDB),-drive file=$(HDB),format=$(HDBFMT),if=ide,index=1)
+# Другий диск - готовий образ, наприклад із розділами Windows: make run HDB=disk2.img (для VHD: HDBFMT=vpc, VHDX: vhdx)
+HDB    =
+HDBFMT = raw
 
 run-iso: freedom.iso disk
 	$(QEMU) -cdrom freedom.iso -drive file=disk.img,format=raw,if=ide
@@ -82,6 +86,7 @@ PAGE = page.c layout.c svg.c raster.c css.c dom.c html.c pool.c img.c webp.c inf
 test:
 	gcc -O1 -g -Wall -fsanitize=address,undefined tests/test_mem.c pmm.c heap.c -o tests/test_mem && ./tests/test_mem
 	gcc -O1 -g -Wall -fsanitize=address,undefined tests/test_fs.c fs.c heap.c -o tests/test_fs && ./tests/test_fs
+	gcc -O1 -g -Wall -fsanitize=address,undefined tests/test_disk.c blk.c part.c fat.c ntfs.c vfs.c fs.c heap.c inflate.c -o tests/test_disk && ./tests/test_disk
 	gcc -O1 -g -Wall -fsanitize=address,undefined tests/test_persist.c persist.c fs.c heap.c -o tests/test_persist && ./tests/test_persist
 	gcc -O1 -g -Wall -fsanitize=address,undefined tests/test_crypto.c crypto.c wifi.c wifi_sim.c -o tests/test_crypto && ./tests/test_crypto
 	gcc -O1 -g -Wall -fsanitize=address,undefined tests/test_web.c http.c url.c cookie.c html.c inflate.c -o tests/test_web && ./tests/test_web
@@ -101,8 +106,8 @@ test:
 	gcc -O1 -g -Wall $(JSAN) tests/test_page.c tests/text_stub.c $(PAGE) -o tests/test_page && ./tests/test_page
 	gcc -O1 -g -Wall -fsanitize=address,undefined -DRTC_FAKE_PORTS tests/test_clock.c clock.c rtc.c fs.c heap.c -o tests/test_clock && ./tests/test_clock
 	gcc -O1 -g -Wall -fsanitize=address,undefined tests/test_calc.c calc.c -o tests/test_calc && ./tests/test_calc
-	gcc -O1 -g -Wall -fsanitize=address,undefined -DGFX_FAKE_PORTS -no-pie tests/test_gui.c gfx.c font.c fs.c heap.c ui.c apps.c calc.c clock.c clockui.c png.c paint.c text.c raster.c fonts.s img.c webp.c inflate.c -o tests/test_gui && ./tests/test_gui
+	gcc -O1 -g -Wall -fsanitize=address,undefined -DGFX_FAKE_PORTS -no-pie tests/test_gui.c gfx.c font.c fs.c blk.c part.c fat.c ntfs.c vfs.c disk.c diskui.c heap.c ui.c apps.c calc.c clock.c clockui.c png.c paint.c text.c raster.c fonts.s img.c webp.c inflate.c -o tests/test_gui && ./tests/test_gui
 
 clean:
 	rm -rf iso/root freedom.iso
-	rm -f *.o *.elf freedom.bin freedom-gfx.bin tests/test_mem tests/test_fs tests/test_persist tests/test_crypto tests/test_web tests/test_net tests/test_bignum tests/test_p256 tests/test_rsa tests/test_x25519 tests/test_asn1 tests/test_x509 tests/test_p384 tests/test_roots tests/test_gui tests/test_img tests/test_text tests/test_paint tests/test_calc tests/test_js tests/test_page tests/test_clock user/*.o user/*.elf user/*.bin
+	rm -f *.o *.elf freedom.bin freedom-gfx.bin tests/test_mem tests/test_fs tests/test_persist tests/test_crypto tests/test_web tests/test_net tests/test_bignum tests/test_p256 tests/test_rsa tests/test_x25519 tests/test_asn1 tests/test_x509 tests/test_p384 tests/test_roots tests/test_gui tests/test_img tests/test_text tests/test_paint tests/test_calc tests/test_js tests/test_page tests/test_clock tests/test_disk user/*.o user/*.elf user/*.bin

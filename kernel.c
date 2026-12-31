@@ -1,8 +1,9 @@
-/* Freedom OS 1.7: нова стільниця, калькулятор, Freedom Draw; 1.6: згладжені шрифти, SVG, WebP, cookies; 1.5: CSS, картинки і JavaScript у браузері; 1.4: HTTPS (TLS 1.2, X.509); 1.3: мережа (Ethernet, TCP/IP, прототип Wi-Fi) і браузер; 1.2: файли в GUI, захист /bin; 1.1: зміна розміру вікон; 1.0: стільниця (вікна, миша), кирилиця (UTF-8) і українська розкладка.
+/* Freedom OS 1.8: розділи MBR і GPT, FAT32, NTFS; 1.7: нова стільниця, калькулятор, Freedom Draw; 1.6: згладжені шрифти, SVG, WebP, cookies; 1.5: CSS, картинки і JavaScript у браузері; 1.4: HTTPS (TLS 1.2, X.509); 1.3: мережа (Ethernet, TCP/IP, прототип Wi-Fi) і браузер; 1.2: файли в GUI, захист /bin; 1.1: зміна розміру вікон; 1.0: стільниця (вікна, миша), кирилиця (UTF-8) і українська розкладка.
  * Увага: текстовий режим VGA знає лише CP437, тому весь вивід англійською. */
 #include <stdint.h>
 #include <stddef.h>
 #include "clock.h"
+#include "disk.h"
 #include "mem.h"
 #include "sched.h"
 #include "fs.h"
@@ -525,7 +526,7 @@ static uintptr_t syscall_handler(struct regs *r) {
             if (!c || c->parent != dir) continue;
             if (k++ == r->rsi) {
                 struct udirent *o = (struct udirent *)r->rdx;
-                for (int j = 0; j < 28; j++) o->name[j] = c->name[j];
+                for (int j = 0; j < 28; j++) o->name[j] = j < 27 ? c->name[j] : 0;
                 o->size = c->size; o->type = c->type;
                 r->rax = 0;
                 break;
@@ -769,7 +770,7 @@ static volatile int sync_busy = 0, sync_owner = -1;     /* замок запис
 static void cmd_kill(const char *arg) {
     int id = (int)parse_uint(arg);
     uint32_t f = irq_save();
-    int busy = sync_owner > 0 && id == sync_owner;  /* інакше замок диска лишився б зайнятим назавжди */
+    int busy = id > 0 && (id == sync_owner || id == disk_owner());  /* інакше замок диска лишився б зайнятим назавжди */
     int r = busy ? -1 : task_kill(id);
     irq_restore(f);
     if (busy) puts("This task is writing to the disk, try again\n");
@@ -778,8 +779,15 @@ static void cmd_kill(const char *arg) {
 }
 
 /* ---------- файлова система ---------- */
-static int cwd = 0;
-int sys_shell_cwd(void) { return cwd; }          /* для стільниці: не видаляти каталог, у якому стоїть термінал */
+static char cwdp[VPATH_MAX] = "/";               /* поточний каталог терміналу: у пам'яті або на розділі диска */
+const char *sys_shell_cwd(void) { return cwdp; } /* для стільниці: не видаляти каталог, у якому стоїть термінал */
+static int cwd_node(void) { int i = fs_resolve(0, cwdp); return i < 0 ? 0 : i; }      /* для програм: вони бачать лише файли в пам'яті */
+static const char *full(const char *arg) {       /* аргумент команди -> абсолютний шлях (спільний буфер); лапки навколо зайві, але дозволені */
+    static char p[VPATH_MAX], q[VPATH_MAX];
+    size_t n = kstrlen(arg);
+    if (n > 1 && n < sizeof q && arg[0] == '"' && arg[n - 1] == '"') { ks_cpy(q, arg + 1, sizeof q); q[n - 2] = 0; arg = q; }
+    return vfs_abs(cwdp, arg, p) ? "/?" : p;
+}
 
 static void fs_err(int e) { puts("Error: "); puts(fs_strerror(e)); putc('\n'); }
 
@@ -792,12 +800,12 @@ static void put_dec_w(uint32_t v, int w) {
 }
 
 /* ---------- диск: автозбереження ---------- */
-static int disk_ok = 0;                          /* диск знайдено і він достатньо великий */
 static uint32_t synced_gen = 0;                  /* версія файлів, яка вже на диску */
 
-static int ata_rd(uint32_t lba, uint32_t n, void *b) { return ata_read(lba, n, b); }
-static int ata_wr(uint32_t lba, uint32_t n, const void *b) { return ata_write(lba, n, b); }
-static struct blockdev ata_bd = { 0, ata_rd, ata_wr };
+static struct blk store; static int stored;      /* ділянка диска, де лежать файли Freedom OS */
+static int st_rd(uint32_t lba, uint32_t n, void *b) { disk_lock(1); int r = blk_read(&store, lba, n, b); disk_lock(0); return r; }
+static int st_wr(uint32_t lba, uint32_t n, const void *b) { disk_lock(1); int r = blk_write(&store, lba, n, b) || blk_flush(&store) ? -1 : 0; disk_lock(0); return r; }
+static struct blockdev store_bd = { 0, st_rd, st_wr };
 
 /* Запис на диск можуть ініціювати і шелл, і стільниця: тримаємо простий замок, щоб не писали одночасно */
 static int sync_lock(void) {
@@ -808,6 +816,8 @@ static int sync_lock(void) {
     return ok;
 }
 static void sync_unlock(void) { sync_owner = -1; sync_busy = 0; }
+
+static void sync_wait(void) { while (!sync_lock()) { if (task_current() == 0) __asm__ volatile("hlt"); else task_sleep(1); } }
 
 static void autosync(void) {                     /* викликається перед кожним запрошенням, якщо файли змінилися */
     if (!persist_ready() || fs_generation() == synced_gen) return;
@@ -843,47 +853,48 @@ void sys_autosync(void) {                        /* для стільниці */
 
 static void prompt(void) {
     autosync();
-    char b[FS_PATH_MAX];
-    if (fs_path(cwd, b, sizeof b) < 0) { b[0] = '?'; b[1] = 0; }
-    puts("freedom:"); puts(b); puts("> ");
+    puts("freedom:"); puts(cwdp); puts("> ");
 }
 
+static void put_size(uint64_t v, int w) {        /* байти, а завеликі для 32 біт - у мегабайтах */
+    if (v <= 0xFFFFFFFFu) { put_dec_w((uint32_t)v, w); return; }
+    put_dec_w((uint32_t)(v >> 20), w - 1); putc('M');
+}
 static void cmd_ls(const char *arg) {
-    int d = fs_resolve(cwd, *arg ? arg : ".");
-    if (d < 0) { fs_err(d); return; }
-    const struct fs_node *n = fs_get(d);
-    if (n->type == FS_FILE) { put_dec_w(n->size, 7); puts("  "); puts(n->name); putc('\n'); return; }
-    int any = 0;
-    for (int i = 1; i < FS_MAX_NODES; i++) {
-        const struct fs_node *c = fs_get(i);
-        if (!c || c->parent != d) continue;
-        any = 1;
-        if (c->type == FS_DIR) { puts("  <DIR>  "); puts(c->name); puts("/\n"); }
-        else { put_dec_w(c->size, 7); puts("  "); puts(c->name); putc('\n'); }
+    struct vlist l; struct vstat s; const char *p = full(*arg ? arg : ".");
+    int r = vfs_stat(p, &s);
+    if (r < 0) { fs_err(r); return; }
+    if (s.type == FS_FILE) { put_size(s.size, 10); puts("  "); puts(vfs_base(p)); putc('\n'); return; }
+    if ((r = vfs_list(p, &l)) < 0) { fs_err(r); return; }
+    fg_interrupt = 0;
+    for (uint32_t i = 0; i < l.n && !fg_interrupt; i++) {
+        const struct vent *c = &l.v[i];
+        if (c->type == FS_DIR) puts("     <DIR>"); else put_size(c->size, 10);
+        puts("  "); puts(c->name); puts(c->type == FS_DIR ? "/" : ""); puts(c->odd ? "  (link or encrypted)\n" : "\n");
     }
-    if (!any) puts("(empty)\n");
+    if (!l.n) puts("(empty)\n");
+    vlist_free(&l);
 }
 
 static void cmd_cd(const char *arg) {
-    int d = fs_resolve(cwd, *arg ? arg : "/");
-    if (d < 0) fs_err(d);
-    else if (fs_get(d)->type != FS_DIR) fs_err(FS_ENOTDIR);
-    else cwd = d;
+    struct vstat s; const char *p = full(*arg ? arg : "/");
+    int r = vfs_stat(p, &s);
+    if (r < 0) fs_err(r);
+    else if (s.type != FS_DIR) fs_err(FS_ENOTDIR);
+    else ks_cpy(cwdp, p, sizeof cwdp);
 }
 
-static void cmd_pwd(void) {
-    char b[FS_PATH_MAX];
-    if (fs_path(cwd, b, sizeof b) == 0) { puts(b); putc('\n'); }
-}
+static void cmd_pwd(void) { puts(cwdp); putc('\n'); }
 
 static void cmd_cat(const char *arg) {
     if (!*arg) { puts("Usage: cat <file>\n"); return; }
-    int i = fs_resolve(cwd, arg);
-    if (i < 0) { fs_err(i); return; }
-    const struct fs_node *n = fs_get(i);
-    if (n->type != FS_FILE) { fs_err(FS_EISDIR); return; }
-    for (uint32_t k = 0; k < n->size; k++) putc((char)n->data[k]);
-    if (n->size && n->data[n->size - 1] != '\n') putc('\n');
+    uint8_t *d; uint32_t n;
+    int r = vfs_load(full(arg), &d, &n, 1u << 20);   /* довшого на цьому екрані не прочитати */
+    if (r < 0) { fs_err(r); return; }
+    fg_interrupt = 0;
+    for (uint32_t k = 0; k < n && !fg_interrupt; k++) putc((char)d[k]);
+    if (n && d[n - 1] != '\n') putc('\n');
+    kfree(d);
 }
 
 static void cmd_echo(const char *arg) {
@@ -894,36 +905,62 @@ static void cmd_echo(const char *arg) {
     const char *f = gt + (append ? 2 : 1);
     while (*f == ' ') f++;
     if (!*f) { puts("Usage: echo text > file   (>> to append)\n"); return; }
-    char buf[130]; int n = 0;
-    for (const char *t = arg; t < gt && n < 127; t++) buf[n++] = *t;
+    char buf[512]; int n = 0;
+    for (const char *t = arg; t < gt && n < 510; t++) buf[n++] = *t;
     while (n > 0 && buf[n - 1] == ' ') n--;
     buf[n++] = '\n';
-    int r = fs_write_path(cwd, f, buf, (uint32_t)n, append);
+    int r = vfs_save(full(f), buf, (uint32_t)n, append);
     if (r < 0) fs_err(r);
 }
 
+/* Відрізати шлях; з пробілами - у лапках: cp "My file.txt" /mnt/hda1 */
+static const char *next_path(const char *s, char *o, int max) {
+    int n = 0; char q = *s == '"' ? *s++ : ' ';
+    while (*s && *s != q && n < max - 1) o[n++] = *s++;
+    o[n] = 0;
+    if (*s == '"') s++;
+    while (*s == ' ') s++;
+    return s;
+}
+static int copy_tick(void *u, uint64_t done, uint64_t total) {      /* великі копії показують відсотки; Ctrl+C перериває */
+    int *last = u, p = total ? (int)(done * 100 / total) : 100;
+    if (total > (32u << 20) && p / 10 != *last / 10) { put_dec((uint32_t)p / 10 * 10); puts("% "); *last = p; }
+    return fg_interrupt;
+}
 static void cmd_cp(const char *arg) {
-    char src[FS_PATH_MAX]; int n = 0;
-    while (*arg && *arg != ' ' && n < FS_PATH_MAX - 1) src[n++] = *arg++;
-    src[n] = 0;
-    while (*arg == ' ') arg++;
-    if (!n || !*arg) { puts("Usage: cp <src> <dst>\n"); return; }
-    int r = fs_copy(cwd, src, arg);
+    static char a[VPATH_MAX], src[VPATH_MAX], b[VPATH_MAX];
+    int rec = kstartswith(arg, "-r "), last = 0;
+    if (rec) for (arg += 3; *arg == ' '; arg++) { }
+    next_path(next_path(arg, a, sizeof a), b, sizeof b);
+    if (!a[0] || !b[0]) { puts("Usage: cp [-r] <src> <dst>   (use \"quotes\" for names with spaces)\n"); return; }
+    ks_cpy(src, full(a), sizeof src);
+    fg_interrupt = 0;
+    int r = vfs_copy(src, full(b), rec, copy_tick, &last);
+    if (last) putc('\n');
     if (r < 0) fs_err(r);
 }
 
-static void tree(int dir, int depth) {
-    for (int i = 1; i < FS_MAX_NODES; i++) {
-        const struct fs_node *c = fs_get(i);
-        if (!c || c->parent != dir) continue;
-        for (int k = 0; k < depth; k++) puts("  ");
-        puts(c->name);
-        if (c->type == FS_DIR) { puts("/\n"); tree(i, depth + 1); } else putc('\n');
+static void tree(const char *path, int depth) {
+    struct vlist l; char *q = depth < 32 ? kmalloc(VPATH_MAX) : 0;
+    if (!q) return;
+    if (!vfs_list(path, &l)) {
+        for (uint32_t i = 0; i < l.n && !fg_interrupt; i++) {
+            for (int k = 0; k < depth; k++) puts("  ");
+            puts(l.v[i].name);
+            if (l.v[i].type != FS_DIR) { putc('\n'); continue; }
+            puts("/\n");
+            if (kstrlen(path) + kstrlen(l.v[i].name) + 2 > VPATH_MAX) continue;
+            ks_cpy(q, path, VPATH_MAX); if (path[1]) ks_cat(q, "/", VPATH_MAX);
+            ks_cat(q, l.v[i].name, VPATH_MAX);
+            tree(q, depth + 1);
+        }
+        vlist_free(&l);
     }
+    kfree(q);
 }
 
 static void cmd_df(void) {
-    uint32_t nn = 0, bytes = 0;
+    uint32_t nn = 0, bytes = 0; uint64_t a, b;
     for (int i = 0; i < FS_MAX_NODES; i++) {
         const struct fs_node *n = fs_get(i);
         if (!n) continue;
@@ -933,6 +970,13 @@ static void cmd_df(void) {
     puts("Nodes: "); put_dec(nn); puts("/"); put_dec(FS_MAX_NODES);
     puts(" used, file data: "); put_dec(bytes / 1024); puts(" KB\n");
     if (persist_ready()) { puts("Disk : room for "); put_dec(persist_capacity() / 2048); puts(" MB of files, one file up to "); put_dec(FS_MAX_FILE >> 20); puts(" MB\n"); }
+    for (int i = 0; vfs_mount(i); i++) {
+        char p[24] = "/mnt/";
+        ks_cat(p, vfs_mount(i)->name, sizeof p);
+        puts(p); puts("  "); puts(vfs_mount(i)->vol->fs);
+        if (!vfs_space(p, &a, &b)) { puts("  "); put_dec((uint32_t)(b >> 20)); puts(" MB free of "); put_dec((uint32_t)(a >> 20)); puts(" MB"); }
+        puts(vfs_mount(i)->vol->ro ? "  read-only\n" : "\n");
+    }
 }
 
 static int has_slash(const char *p) { for (; *p; p++) if (*p == '/') return 1; return 0; }
@@ -951,22 +995,20 @@ static void parse_args(const char *arg, char *out, int *bg) {
  * search_cwd=1 (команда run): спершу шукаємо у поточному каталозі, потім у /bin.
  * Для голого імені команди шукаємо лише в /bin, щоб випадково не виконати текстовий файл. */
 static int launch(const char *prog, const char *args, int bg, int search_cwd) {
-    int i = -1;
-    if (search_cwd || has_slash(prog)) i = fs_resolve(cwd, prog);
-    if ((i < 0 || fs_get(i)->type != FS_FILE) && !has_slash(prog) && kstrlen(prog) < FS_PATH_MAX - 6) {
+    uint8_t *img = 0; uint32_t size = 0; char name[12];
+    int r = search_cwd || has_slash(prog) ? vfs_load(full(prog), &img, &size, USER_MAX_IMAGE + 1) : FS_ENOENT;
+    if (r < 0 && !has_slash(prog) && kstrlen(prog) < FS_PATH_MAX - 6) {
         char alt[FS_PATH_MAX];
-        const char *pre = "/bin/"; int n = 0;
-        while (*pre) alt[n++] = *pre++;
-        for (const char *q = prog; *q; q++) alt[n++] = *q;
-        alt[n] = 0;
-        i = fs_resolve(0, alt);
+        ks_cpy(alt, "/bin/", sizeof alt); ks_cat(alt, prog, sizeof alt);
+        r = vfs_load(alt, &img, &size, USER_MAX_IMAGE + 1);
     }
-    if (i < 0 || fs_get(i)->type != FS_FILE) return -1;
-    const struct fs_node *n = fs_get(i);
-    int id = task_create_user(n->name, n->data, n->size, cwd, args);
+    if (r < 0) return -1;
+    ks_cpy(name, vfs_base(prog), sizeof name);
+    int id = task_create_user(name, img, size, cwd_node(), args);      /* образ скопійовано в сторінки процесу */
+    kfree(img);
     if (id < 0) return -2;
     if (bg) {
-        puts("Started process #"); put_dec((uint32_t)id); puts(" ("); puts(n->name); puts(") in background\n");
+        puts("Started process #"); put_dec((uint32_t)id); puts(" ("); puts(name); puts(") in background\n");
         return 0;
     }
     fg_interrupt = 0;                                  /* foreground: шелл чекає завершення, Ctrl+C - зупиняє */
@@ -1030,44 +1072,99 @@ static void seed_bin(void) {
     fs_set_privileged(0);
 }
 
+/* ---- сховище файлів Freedom OS: весь диск (як до версії 1.8) або окремий розділ ---- */
+int storage_magic(const struct blk *b) {
+    uint8_t s[1024];
+    return b->count >= PERSIST_MIN_SECTORS && !blk_read(b, 0, 2, s) && (le32(s) == 0x4D445246 || le32(s + 512) == 0x4D445246);
+}
+static uint32_t storage_version(const struct blk *b) {      /* найновіший знімок у томі */
+    uint8_t s[1024]; uint32_t v = 0;
+    if (blk_read(b, 0, 2, s)) return 0;
+    for (int i = 0; i < 1024; i += 512) if (le32(s + i) == 0x4D445246 && le32(s + i + 8) > v) v = le32(s + i + 8);
+    return v;
+}
+int storage_where(struct blk *b) { if (stored && b) *b = store; return stored; }
+static int storage_open(const struct blk *b) {
+    store = *b;
+    store_bd.sectors = b->count > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)b->count;
+    int r = persist_attach(&store_bd);
+    stored = r == PST_OK;
+    return r;
+}
+void storage_release(void) { sync_wait(); persist_detach(); stored = 0; sync_unlock(); }
+int storage_use(const struct blk *b) {
+    uint32_t top = stored ? persist_seq() : 0, v;       /* томів може бути кілька: після перезавантаження беремо той, де версія найбільша */
+    disk_lock(1);
+    for (int i = 0; disk_get(i); i++) for (int k = 0; k < disk_get(i)->nv; k++) if (disk_get(i)->v[k].state == DV_FREEDOM && (v = storage_version(&disk_get(i)->v[k].b)) > top) top = v;
+    disk_lock(0);
+    sync_wait();
+    persist_detach();
+    int r = storage_open(b);
+    if (r == PST_OK) r = persist_format(top);
+    if (r == PST_OK) synced_gen = fs_generation(); else { persist_detach(); stored = 0; }
+    sync_unlock();
+    return r == PST_OK ? 0 : r == PST_ESIZE || r == PST_ETOOBIG ? FS_ENOSPC : r == PST_ENOMEM ? FS_ENOMEM : FS_EIO;
+}
+
+static void put_mb(uint64_t sectors) {
+    uint64_t mb = sectors / 2048;
+    if (mb >= 10240) { put_dec((uint32_t)(mb / 1024)); puts(" GB"); } else { put_dec((uint32_t)mb); puts(" MB"); }
+}
+static void put_pad(const char *s, size_t w) { puts(s); for (size_t n = kstrlen(s); n < w; n++) putc(' '); }
+static void show_disk(struct disk *d) {
+    puts(d->name); puts(": "); puts(d->model); puts(", "); put_mb(d->dev.sectors); puts(ata_dma((int)(intptr_t)d->dev.u) ? ", DMA, " : ", PIO, ");
+    puts(d->io_error ? "READ ERROR\n" : d->t.kind == PT_GPT ? "GPT" : d->t.kind == PT_MBR ? "MBR" : d->nv ? "no partitions" : "blank\n");
+    if (d->t.damaged) puts(d->t.damaged == 1 ? " (main GPT copy damaged, the backup one is used)" : " (backup GPT copy missing, any change restores it)");
+    if (!d->io_error && (d->t.kind || d->nv)) putc('\n');
+    for (int i = 0; i < d->nv; i++) {
+        struct dview *v = &d->v[i];
+        puts("  "); put_pad(v->name, 7); put_pad(v->what ? v->what : "?", 19); put_mb(v->b.count);
+        if (v->state == DV_MOUNTED) { puts("  /mnt/"); puts(v->name); if (v->vol.label[0]) { puts("  \""); puts(v->vol.label); puts("\""); } if (v->vol.ro) puts("  read-only"); if (v->vol.unclean) puts("  (was not shut down cleanly)"); }
+        if (v->state == DV_FREEDOM) puts(disk_busy_with(d, v->num) ? "  files of Freedom OS, saved automatically" : "  files of Freedom OS (not in use)");
+        if (v->state == DV_BAD) puts("  damaged file system");
+        putc('\n');
+    }
+}
+static void cmd_disks(void) {
+    if (!disk_get(0)) puts("No disks: files live in RAM only\n");
+    for (int i = 0; disk_get(i); i++) show_disk(disk_get(i));
+}
+
 static void storage_init(void) {
-    int mounted = 0;
-    if (ata_init()) {
-        ata_bd.sectors = ata_sectors();
-        puts("Disk: "); puts(ata_model()); puts(", "); put_dec(ata_sectors() / 2048); puts(" MB\n");
-        if (persist_attach(&ata_bd) != PST_OK) {
-            puts("Disk is too small for a Freedom OS volume (need 4 MB): RAM only.\n");
-        } else {
-            disk_ok = 1;
-            int r = persist_mount();
-            if (r == PST_OK) {
-                mounted = 1;
-                puts("Files loaded from disk (version "); put_dec(persist_seq()); puts(").\n");
-            } else if (r == PST_ENOFMT) {
-                puts("This disk is not a Freedom OS volume, so nothing is written to it.\n"
-                     "Type 'format yes' to use it (this ERASES the disk!).\n");
-            } else puts("Disk read error: files live in RAM only.\n");
+    int n = disk_init(); const struct dview *mounted = 0, *best; uint32_t limit = 0xFFFFFFFFu;
+    do {                                             /* томи Freedom OS - від найновішого; зіпсований пропускаємо */
+        uint32_t top = 0, s;
+        best = 0;
+        for (int i = 0; disk_get(i); i++) for (int k = 0; k < disk_get(i)->nv; k++) {
+            const struct dview *v = &disk_get(i)->v[k];
+            if (v->state == DV_FREEDOM && (s = storage_version(&v->b)) > top && s < limit) { top = s; best = v; }
         }
-    } else puts("No disk found: files live in RAM only.\n");
+        if (!best) break;
+        const struct dview *v = best;
+        limit = top;
+        int r = storage_open(&v->b);
+        if (r == PST_OK) r = persist_mount();
+        if (r == PST_OK) mounted = v;
+        else { puts("Cannot load files from "); puts(v->name); puts(": "); puts(persist_strerror(r)); putc('\n'); persist_detach(); stored = 0; }
+    } while (!mounted);
+    if (!n) puts("No disk found: files live in RAM only.\n"); else cmd_disks();
+    if (mounted) { puts("Files loaded from "); puts(mounted->name); puts(" (version "); put_dec(persist_seq()); puts(").\n"); }
+    if (n && !mounted) puts("Nothing is written to the disks until you choose where to keep your files:\n"
+                            "'format yes' takes the whole blank disk hda, 'help disk' tells about partitions.\n");
     if (!mounted) fs_seed();
     seed_bin();
     putc('\n');
 }
 
 static void cmd_disk(void) {
-    if (!disk_ok) {
-        puts(ata_sectors() ? "Disk is too small for Freedom OS (RAM only)\n" : "No disk: files live in RAM only\n");
-        return;
-    }
-    puts("Disk   : "); puts(ata_model()); puts(", "); put_dec(ata_sectors() / 2048); puts(" MB\n");
-    puts("Mode   : "); puts(ata_dma() ? "DMA\n" : "PIO (slow)\n");
-    if (persist_ready()) { puts("Storage: Freedom OS volume, version "); put_dec(persist_seq()); puts(", autosave ON\n"); }
-    else puts("Storage: not formatted, files stay in RAM. 'format yes' erases the disk and enables saving.\n");
+    cmd_disks();
+    if (persist_ready()) { puts("Storage: version "); put_dec(persist_seq()); puts(", autosave ON\n"); }
+    else puts("Storage: not chosen, your files stay in RAM (see 'help disk')\n");
 }
 
 static void cmd_sync(void) {
     if (!persist_ready()) { puts("No formatted disk to save to (see disk)\n"); return; }
-    while (!sync_lock()) __asm__ volatile("hlt");
+    sync_wait();
     int r = persist_sync();
     synced_gen = fs_generation();
     sync_unlock();
@@ -1076,18 +1173,73 @@ static void cmd_sync(void) {
 }
 
 static void cmd_format(const char *arg) {
-    if (!disk_ok) { puts("No usable disk.\n"); return; }
-    if (kstrcmp(arg, "yes")) {
-        puts("WARNING: this ERASES the beginning of the disk ("); puts(ata_model());
-        puts(", "); put_dec(ata_sectors() / 2048);
-        puts(" MB) and turns it into a Freedom OS volume.\nType 'format yes' to continue.\n");
+    struct disk *d = disk_get(0);
+    if (!d) { puts("No usable disk.\n"); return; }
+    if (d->io_error || d->t.kind != PT_EMPTY || (d->nv && d->v[0].state != DV_FREEDOM)) {      /* чужі розділи й файли ця команда не чіпає */
+        puts(d->name); puts(" already has partitions or a file system, so 'format' refuses to touch it:\n"); show_disk(d);
+        puts("To keep Freedom OS files here, make a partition and run: mkfs freedom <partition> yes\n");
         return;
     }
-    while (!sync_lock()) __asm__ volatile("hlt");
-    int r = persist_format();
-    sync_unlock();
-    if (r == PST_OK) { synced_gen = fs_generation(); puts("Disk formatted. Files are now saved automatically.\n"); }
-    else { puts("Format failed: "); puts(persist_strerror(r)); putc('\n'); }
+    if (kstrcmp(arg, "yes")) {
+        puts("WARNING: this ERASES the disk "); puts(d->name); puts(" ("); puts(d->model); puts(", "); put_mb(d->dev.sectors);
+        puts(") and turns it into a Freedom OS volume.\nType 'format yes' to continue.\n");
+        return;
+    }
+    int r = disk_mkfs(d, 0, PK_FREEDOM, "");
+    if (r < 0) { puts("Format failed: "); puts(disk_strerror(r)); putc('\n'); }
+    else puts("Disk formatted. Files are now saved automatically.\n");
+}
+
+/* part <диск> new gpt|mbr yes; part <диск> add <МБ|all> [вид] [ім'я]; part <диск> del <номер> yes */
+static const char *next_word(const char *s, char *out, int max);
+static void part_usage(void) {
+    puts("Usage: part <disk> new gpt|mbr yes          new empty table, ERASES the whole disk\n"
+         "       part <disk> add <MB|all> [fat32|freedom|linux|ntfs] [name]\n"
+         "       part <disk> del <number> yes         delete a partition with its files\n");
+}
+static int disk_result(int r, const char *ok) {
+    if (r < 0) { puts("Error: "); puts(disk_strerror(r)); putc('\n'); return 0; }
+    puts(ok);
+    return 1;
+}
+static void cmd_part(const char *arg) {
+    char dn[16], op[16], a[32], b[32];
+    const char *p = next_word(next_word(next_word(arg, dn, sizeof dn), op, sizeof op), a, sizeof a), *rest = next_word(p, b, sizeof b);
+    if (!dn[0]) { cmd_disks(); return; }
+    struct disk *d = disk_named(dn);
+    if (!d) { puts("No such disk (see disks)\n"); return; }
+    int num = (int)parse_uint(a);
+    if (!kstrcmp(op, "new") && (!kstrcmp(a, "gpt") || !kstrcmp(a, "mbr"))) {
+        if (kstrcmp(b, "yes")) {
+            show_disk(d); puts("ALL of this will be ERASED. Add 'yes' to the command to continue.\n");
+            if (disk_busy_with(d, -1)) puts("Your Freedom OS files are kept on this disk. They will stay in RAM only.\n");
+            return;
+        }
+        if (disk_result(disk_table(d, a[0] == 'g' ? PT_GPT : PT_MBR), "New partition table created.\n")) show_disk(d);
+    } else if (!kstrcmp(op, "add") && a[0]) {
+        static const char *const kinds[] = { "fat32", "ntfs", "freedom", "linux" };
+        int what = b[0] ? -1 : PK_FAT32;
+        for (int i = 0; i < 4; i++) if (!kstrcmp(b, kinds[i])) what = i;
+        if (what < 0 || (!num && kstrcmp(a, "all"))) { part_usage(); return; }
+        int r = disk_add(d, what, 0, (uint64_t)num, rest);
+        if (disk_result(r, "Partition created")) { puts(": "); puts(d->name); put_dec((uint32_t)r); puts(what == PK_FAT32 || what == PK_FREEDOM ? ". Now format it with mkfs.\n" : ".\n"); show_disk(d); }
+    } else if (!kstrcmp(op, "del") && num) {
+        if (kstrcmp(b, "yes")) { puts("The partition and all its files will be LOST. Add 'yes' to the command to continue.\n"); return; }
+        if (disk_result(disk_del(d, num), "Partition deleted.\n")) show_disk(d);
+    } else part_usage();
+}
+static void cmd_mkfs(const char *arg) {
+    char fs[16], pn[16], label[32], yes[8]; struct disk *d = 0;
+    const char *p = next_word(next_word(next_word(arg, fs, sizeof fs), pn, sizeof pn), label, sizeof label);
+    next_word(p, yes, sizeof yes);
+    if (!kstrcmp(label, "yes") && !yes[0]) { yes[0] = 'y'; label[0] = 0; }
+    int what = !kstrcmp(fs, "fat32") ? PK_FAT32 : !kstrcmp(fs, "freedom") ? PK_FREEDOM : -1;
+    if (what < 0 || !pn[0]) { puts("Usage: mkfs fat32|freedom <partition> [label] yes\n"); return; }
+    struct dview *v = disk_view(pn, &d);
+    int num = v ? v->num : 0;
+    if (!v && !((d = disk_named(pn)) && d->t.kind == PT_EMPTY && !d->nv)) { puts("No such partition (see disks)\n"); return; }      /* порожній диск можна й без таблиці */
+    if (!yes[0]) { puts("Everything on "); puts(pn); puts(" will be ERASED. Add 'yes' to the command to continue.\n"); return; }
+    if (disk_result(disk_mkfs(d, num, what, label), what == PK_FREEDOM ? "Done. Your files are now saved here automatically.\n" : "Formatted.\n")) show_disk(d);
 }
 
 static void cmd_gui(void) {
@@ -1183,7 +1335,7 @@ static void cmd_web(const char *arg, int save) {
     if (save) {
         int w = 0;
         if (r.status != 200 || r.truncated) puts("Not saved: the server did not return the whole file\n");
-        else if ((w = fs_write_path(cwd, file, r.body, r.len, 0)) < 0) fs_err(w);
+        else if ((w = vfs_save(full(file), r.body, r.len, 0)) < 0) fs_err(w);
     } else if (r.type[0] && !kstartswith(r.type, "text/")) puts("Not a text page (use get to save it)\n");
     else {
         struct page *pg = html_parse(r.body, r.len, r.charset, r.type[0] && kstrcmp(r.type, "text/html"));
@@ -1322,7 +1474,7 @@ static void run(const char *cmd) {
     while (*arg == ' ') arg++;
     if (!kstrcmp(cmd, "help")) {
         puts("Commands:\n"
-             "  help [fs|mem|prog|net]   more help\n"
+             "  help [fs|disk|mem|prog|net]   more help\n"
              "  clear, echo <t>, color <0-F>, uptime, about, reboot, halt\n"
              "  spawn <kind>   kernel task: counter spinner busy countdown\n"
              "  ps, kill <id>  list / stop tasks and processes\n"
@@ -1361,7 +1513,7 @@ static void run(const char *cmd) {
              "  vmtest         test virtual memory mapping\n"
              "  peek <hex>     read memory at address (try 0)\n");
     } else if (!kstrcmp(cmd, "help fs")) {
-        puts("File system (RAM):\n"
+        puts("Files (in RAM; partitions of the disks are under /mnt):\n"
              "  ls [path]      list directory\n"
              "  cd [path]      change directory\n"
              "  pwd            current directory\n"
@@ -1369,13 +1521,22 @@ static void run(const char *cmd) {
              "  touch <path>   create empty file\n"
              "  cat <file>     show file\n"
              "  echo t > f     write text to file (>> appends)\n"
-             "  cp <a> <b>     copy file\n"
+             "  cp [-r] <a> <b>   copy file/folder; names with spaces in \"quotes\"\n"
              "  rm [-r] <path> remove file/folder (-r: with contents)\n"
-             "  tree           show all files\n"
+             "  tree [path]    show all files\n"
              "  df             file system usage\n"
-             "  disk           disk and storage status\n"
+             "  disk           disks and where your files are kept (help disk)\n"
              "  sync           save files to disk now (automatic otherwise)\n"
-             "  format yes     use the disk for Freedom OS (ERASES it)\n");
+             "  format yes     keep files on the whole blank disk hda\n");
+    } else if (!kstrcmp(cmd, "help disk")) {
+        puts("Disks hda..hdd, partitions hda1, hda2... FAT32 and NTFS (read-only) open by themselves in /mnt/hda1.\n"
+             "  disks          list disks and partitions\n"
+             "  part <disk> new gpt|mbr yes      new empty table (ERASES the disk)\n"
+             "  part <disk> add <MB|all> [fat32|freedom|linux|ntfs] [name]\n"
+             "  part <disk> del <number> yes     delete a partition\n"
+             "  mkfs fat32|freedom <partition> [label] yes     format a partition\n"
+             "To keep your own files on a partitioned disk: part hda add 500 freedom, then\n"
+             "mkfs freedom hda1 yes. The desktop has the same in the Disks window.\n");
     } else if (!kstrcmp(cmd, "clear")) {
         clear();
     } else if (kstartswith(cmd, "echo ")) {
@@ -1388,10 +1549,10 @@ static void run(const char *cmd) {
         cmd_pwd();
     } else if (!kstrcmp(word, "mkdir")) {
         if (!*arg) puts("Usage: mkdir <path>\n");
-        else { int r = fs_create(cwd, arg, FS_DIR); if (r < 0) fs_err(r); }
+        else { int r = vfs_create(full(arg), FS_DIR); if (r < 0) fs_err(r); }
     } else if (!kstrcmp(word, "touch")) {
         if (!*arg) puts("Usage: touch <path>\n");
-        else if (fs_resolve(cwd, arg) < 0) { int r = fs_create(cwd, arg, FS_FILE); if (r < 0) fs_err(r); }
+        else { int r = vfs_create(full(arg), FS_FILE); if (r < 0 && r != FS_EEXIST) fs_err(r); }
     } else if (!kstrcmp(word, "cat")) {
         cmd_cat(arg);
     } else if (!kstrcmp(word, "cp")) {
@@ -1401,11 +1562,12 @@ static void run(const char *cmd) {
         else if (kstartswith(arg, "-r ")) {            /* -r: разом із вмістом */
             const char *p = arg + 3;
             while (*p == ' ') p++;
-            int r = *p ? fs_remove_tree(cwd, p, cwd) : FS_EINVAL;
+            int r = *p ? vfs_remove(full(p), 1, cwdp) : FS_EINVAL;
             if (r < 0) fs_err(r);
-        } else { int r = fs_remove(cwd, arg, cwd); if (r < 0) fs_err(r); }
+        } else { int r = vfs_remove(full(arg), 0, cwdp); if (r < 0) fs_err(r); }
     } else if (!kstrcmp(word, "tree")) {
-        puts("/\n"); tree(0, 1);
+        const char *q = full(*arg ? arg : "."); char *t = kmalloc(VPATH_MAX);
+        if (t) { ks_cpy(t, q, VPATH_MAX); puts(t); putc('\n'); fg_interrupt = 0; tree(t, 1); kfree(t); }
     } else if (!kstrcmp(word, "df")) {
         cmd_df();
     } else if (!kstrcmp(word, "net")) {
@@ -1426,6 +1588,12 @@ static void run(const char *cmd) {
         cmd_gui();
     } else if (!kstrcmp(word, "disk")) {
         cmd_disk();
+    } else if (!kstrcmp(word, "disks")) {
+        cmd_disks();
+    } else if (!kstrcmp(word, "part")) {
+        cmd_part(arg);
+    } else if (!kstrcmp(word, "mkfs")) {
+        cmd_mkfs(arg);
     } else if (!kstrcmp(word, "sync")) {
         cmd_sync();
     } else if (!kstrcmp(word, "format")) {
@@ -1470,7 +1638,7 @@ static void run(const char *cmd) {
         __asm__ volatile("xor %%edx, %%edx\n mov $1, %%eax\n xor %%ecx, %%ecx\n div %%ecx"
                          : : : "eax", "ecx", "edx");
     } else if (!kstrcmp(cmd, "about")) {
-        puts("Freedom OS 1.7 - x86-64 teaching kernel (IRQ, paging, tasks, fs, ring 3, disk, GUI, network, TLS)\n");
+        puts("Freedom OS 1.8 - x86-64 teaching kernel (IRQ, paging, tasks, fs, ring 3, disk, GUI, network, TLS)\n");
     } else if (!kstrcmp(cmd, "reboot")) {
         autosync_wait();
         reboot();
@@ -1502,17 +1670,17 @@ void kernel_main(uint32_t magic, struct mbinfo *mbi) {
     mem_init(magic, mbi);
     sched_init();
     bar_fill(0x1F);
-    bar_put(1, "Freedom OS 1.7", 0x1F);
+    bar_put(1, "Freedom OS 1.8", 0x1F);
     fs_init();
     __asm__ volatile("sti");
-    puts("Freedom OS 1.7 booted. Type help.\n\n");
+    puts("Freedom OS 1.8 booted. Type help.\n\n");
     storage_init();
     clock_init();                                /* після диска: там лежить вибраний пояс */
     net_init();
     task_create("timesync", timesync_task, 0);
     if (net_if(IF_ETH)) { puts("Network: "); puts(net_if(IF_ETH)->model); puts(" (see help net)\n\n"); }
     if (boot_fb_ok) cmd_gui();                   /* графічний режим від GRUB: стільниця одразу */
-    char buf[128];
+    char buf[512];
     size_t len = 0;
     prompt();
     for (;;) {

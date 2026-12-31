@@ -69,9 +69,11 @@ static const char *const icon_svg[IC_COUNT] = {
     [IC_PAINT] = APP("#f472b6", "#a21caf", "<path d='M24 10c-8 0-14 6-14 14s6 14 13 14c3 0 4-2 3-4s0-4 3-4h4c3 0 5-2 5-6 0-8-6-14-14-14z' fill='#fff'/><circle cx='17' cy='21' r='2.500' fill='#ef4444'/><circle cx='24' cy='16.500' r='2.500' fill='#f59e0b'/><circle cx='31' cy='21' r='2.500' fill='#2563eb'/><circle cx='17' cy='29' r='2.500' fill='#16a34a'/>"),
     [IC_LOOK] = APP("#2dd4bf", "#0f766e", "<rect x='11' y='12' width='26' height='18' rx='3' fill='#fff'/><path d='M13 28l7-8 5 5 4-3 6 6z' fill='#0f766e'/><path d='M20 36h8' stroke='#fff' stroke-width='3' stroke-linecap='round'/>"),
     [IC_CLOCK] = APP("#a78bfa", "#6d28d9", "<circle cx='24' cy='24' r='13' fill='#fff'/><path d='M24 16v8l6 4' fill='none' stroke='#6d28d9' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/>"),
+    [IC_DISKS] = APP("#94a3b8", "#334155", "<rect x='10' y='13' width='28' height='22' rx='4' fill='#fff'/><path d='M10 26h28' stroke='#334155' stroke-width='2.500'/><circle cx='32' cy='30.500' r='2' fill='#22c55e'/><path d='M15 30.500h9' stroke='#94a3b8' stroke-width='2.500' stroke-linecap='round'/>"),
     [IC_POWER] = APP("#f87171", "#dc2626", "<path d='M17 16a11 11 0 1 0 14 0M24 11v11' fill='none' stroke='#fff' stroke-width='3.600' stroke-linecap='round'/>"),
     [IC_LOGO] = "<svg viewBox='0 0 24 24'><path d='M3 5c5-3 8 2 18-1v7c-10 3-13-2-18 1z' fill='#3b82f6'/><path d='M3 12c5-3 8 2 18-1v7c-10 3-13-2-18 1z' fill='#fcd34d'/></svg>",
     [IC_FOLDER] = "<svg viewBox='0 0 24 24'><path d='M2 6.500A2.500 2.500 0 0 1 4.500 4h4.300l2.400 2.500h8.300A2.500 2.500 0 0 1 22 9v9a2.500 2.500 0 0 1-2.500 2.500h-15A2.500 2.500 0 0 1 2 18z' fill='#f59e0b'/><path d='M2 10h20v8a2.500 2.500 0 0 1-2.500 2.500h-15A2.500 2.500 0 0 1 2 18z' fill='#fcd34d'/></svg>",
+    [IC_DRIVE] = "<svg viewBox='0 0 24 24'><rect x='2.500' y='6' width='19' height='12' rx='2.500' fill='#cbd5e1' stroke='#64748b' stroke-width='1.500'/><path d='M3 13h18' stroke='#64748b' stroke-width='1.500'/><circle cx='17.500' cy='15.500' r='1.300' fill='#22c55e'/></svg>",
     [IC_FILE] = "<svg viewBox='0 0 24 24'><path d='M5 4a2 2 0 0 1 2-2h7l5 5v13a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2z' fill='#fff' stroke='#94a3b8' stroke-width='1.500'/><path d='M14 2v5h5M8.500 12h7M8.500 16h5' fill='none' stroke='#94a3b8' stroke-width='1.500'/></svg>",
     [IC_IMAGE] = "<svg viewBox='0 0 24 24'><rect x='3' y='4' width='18' height='16' rx='2.500' fill='#dbeafe' stroke='#60a5fa' stroke-width='1.500'/><circle cx='8.500' cy='9.500' r='1.800' fill='#f59e0b'/><path d='M4 18l5-5 3 3 4-5 4 5v2z' fill='#3b82f6'/></svg>",
     [IC_PEN] = LINE_ICON("<path d='M4 20l1-4L16 5l3 3L8 19z'/><path d='M14 7l3 3'/>"),
@@ -96,7 +98,7 @@ static const struct { const char *svg; int hx, hy; } cur_svg[CUR_COUNT] = {
 };
 #define CUR_SIZE 24
 static struct bitmap *big[IC_COUNT], *cur[CUR_COUNT];        /* big - 72 px, звідки беруться всі розміри */
-static struct { int id, size; struct bitmap *b; } small[48];
+static struct { int id, size; struct bitmap *b; } small[64];
 static int nsmall, inited;
 
 void ui_init(void) {
@@ -112,6 +114,6 @@ void ui_icon(int id, int x, int y, int size) {
     struct bitmap *b = bm_scale(big[id], size, size);
     if (!b) return;
     ui_blit(x, y, b);
-    if (nsmall < 48) { small[nsmall].id = id; small[nsmall].size = size; small[nsmall++].b = b; } else bm_unref(b);
+    if (nsmall < 64) { small[nsmall].id = id; small[nsmall].size = size; small[nsmall++].b = b; } else bm_unref(b);
 }
 const struct bitmap *ui_cursor(int k, int *hx, int *hy) { *hx = cur_svg[k].hx; *hy = cur_svg[k].hy; return cur[k]; }

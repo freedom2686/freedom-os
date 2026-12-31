@@ -25,7 +25,7 @@ static int con_x, con_y = 1, ua, net_on, net_dirty, br_state, br_dirty;
 static struct netif *lan = (struct netif *)&lan;       /* лише як ознака "мережа є" */
 
 void sys_reboot(void) { }
-int  sys_shell_cwd(void) { return 0; }
+const char *sys_shell_cwd(void) { return "/"; }
 void sys_autosync(void) { }
 void sys_mouse_enable(void) { }
 const struct cell *con_cell(int x, int y) { return &cells[y][x]; }
@@ -35,7 +35,8 @@ int  kb_is_ua(void) { return ua; }
 uint32_t sched_now(void) { return now_ticks; }
 void sched_wake(int id, int urgent) { (void)id; (void)urgent; }
 int  task_current(void) { return 1; }
-int  task_create_big(const char *n, void (*fn)(void *), void *arg, uint32_t size) { (void)n; (void)fn; (void)arg; (void)size; return 1; }
+static void (*copying)(void *);                        /* копіювання файлів: "фонова" задача виконається за кілька кроків */
+int  task_create_big(const char *n, void (*fn)(void *), void *arg, uint32_t size) { (void)arg; (void)size; if (!strcmp(n, "copy")) copying = fn; return 1; }
 struct bitmap *anim_at(const struct anim *a, uint32_t t) { (void)a; (void)t; return 0; }      /* сторінок тут немає */
 struct bitmap *svg_draw(const uint8_t *d, uint32_t n, int w, int h) {       /* замість значків - напівпрозорий візерунок */
     struct bitmap *b = bm_new(w, h);
@@ -43,9 +44,22 @@ struct bitmap *svg_draw(const uint8_t *d, uint32_t n, int w, int h) {       /* �
     return b;
 }
 const struct task *task_get(int id) { (void)id; return 0; }
-uint32_t ata_sectors(void) { return 0; }
-const char *ata_model(void) { return ""; }
 int  persist_ready(void) { return 0; }
+
+/* ---- диск у пам'яті: справжні disk.c, vfs.c і fat.c працюють із ним ---- */
+#define HD (40u * 2048)
+static uint8_t hd[HD * 512];
+int  ata_init(void) { return 1; }
+uint64_t ata_sectors(int d) { return d ? 0 : HD; }
+const char *ata_model(int d) { (void)d; return "Test disk"; }
+int  ata_dma(int d) { (void)d; return 1; }
+int  ata_read(int d, uint64_t lba, uint32_t n, void *b) { if (d || lba + n > HD) return -1; memcpy(b, hd + lba * 512, n * 512u); return 0; }
+int  ata_write(int d, uint64_t lba, uint32_t n, const void *b) { if (d || lba + n > HD) return -1; memcpy(hd + lba * 512, b, n * 512u); return 0; }
+int  ata_flush(int d) { (void)d; return 0; }
+int  storage_use(const struct blk *b) { (void)b; return 0; }
+void storage_release(void) { }
+int  storage_where(struct blk *b) { (void)b; return 0; }
+int  storage_magic(const struct blk *b) { (void)b; return 0; }
 static uint32_t rtc_value = 1798588800;                     /* 2026-12-30 */
 uint32_t rtc_now_unix(void) { return rtc_value; }
 void rtc_set_unix(uint32_t t) { rtc_value = t; }
@@ -95,7 +109,7 @@ void outw(uint16_t p, uint16_t v) { if (p == 0x1CE) vbe_idx = v; else if (vbe_id
 uint16_t inw(uint16_t p) { (void)p; return vbe[vbe_idx & 15]; }
 
 /* ---- перевірки ---- */
-static int step, fails;
+static int step, fails, copies;
 static void fail(const char *what) {
     printf("FAIL: step %d: %s\n", step, what);
     if (++fails > 5) exit(1);
@@ -141,7 +155,7 @@ static void random_event(void) {
         btn ^= rnd(3) ? 1 : 2; mouse(0, 0, btn);
         break;
     case 12: case 13:                                                             /* намалювати щось у малювальнику, понатискати калькулятор */
-        for (int i = 0; i < nz; i++) if (wins[zo[i]].kind == K_PAINT || wins[zo[i]].kind == K_CALC || wins[zo[i]].kind == K_LOOK || wins[zo[i]].kind == K_CLOCK) {
+        for (int i = 0; i < nz; i++) if (wins[zo[i]].kind == K_PAINT || wins[zo[i]].kind == K_CALC || wins[zo[i]].kind == K_LOOK || wins[zo[i]].kind == K_CLOCK || wins[zo[i]].kind == K_DISKS || wins[zo[i]].kind == K_FILES) {
             const struct win *w = &wins[zo[i]];
             mouse(w->x + rnd(w->w) - mx, w->y + 40 + rnd(rnd(2) ? 90 : w->h - 40) - my, 0); mouse(0, 0, 1); if (rnd(2)) return;
             for (int k = rnd(4); k; k--) mouse(rnd(301) - 150, rnd(201) - 100, 1);
@@ -159,7 +173,14 @@ static void random_event(void) {
         break;
     }
     case 8: now_ticks += (uint32_t)rnd(120); if (!rnd(4)) clock_poll(); if (!rnd(40)) { win_open(K_CLOCK, 0); damage_all(); } break;
-    case 9: fs_write_path(0, rnd(2) ? "/a.txt" : "/home/b.txt", "text", (uint32_t)rnd(4), rnd(2)); break;
+    case 9: {
+        static const char *const p[] = { "/a.txt", "/home/b.txt", "/mnt/hda1/c.txt", "/mnt/hda1/тека/d.txt" };
+        vfs_save(p[rnd(4)], "text", (uint32_t)rnd(4), rnd(2));
+        if (!rnd(8)) win_open(K_FILES, rnd(2) ? "/mnt/hda1" : "/"), damage_all();
+        if (!rnd(20)) win_open(K_DISKS, 0), damage_all();
+        for (int i = 0; i < nz; i++) if (wins[zo[i]].kind == K_FILES && !rnd(3)) { files_copy(&wins[zo[i]], rnd(8)); if (rnd(2)) files_paste(&wins[zo[i]]); damage_all(); }
+        break;
+    }
     case 10: ua ^= 1; break;
     case 11:
         if (rnd(2)) { net_on ^= 1; net_dirty = 1; } else { br_state += 4; br_dirty = 1; }
@@ -218,6 +239,7 @@ void task_sleep(uint32_t ticks) {                       /* кінець крок
         check_modes();
     } else {
         check_full();
+        if (copying && !rnd(6)) { void (*f)(void *) = copying; copying = 0; f(0); copies++; }
         for (int n = 1 + rnd(3); n; n--) random_event();
     }
     if (++step == STEPS) gui_quit = 1;
@@ -230,10 +252,12 @@ int main(void) {
     heap_init(heap_mem, sizeof heap_mem);
     fs_init();
     fs_create(0, "/home", FS_DIR); fs_create(0, "/home/user", FS_DIR); fs_create(0, "/bin", FS_DIR); clock_init();
+    disk_init();
+    if (disk_table(disk_get(0), PT_GPT) || disk_add(disk_get(0), PK_FAT32, 0, 24, "Data") != 1 || disk_mkfs(disk_get(0), 1, PK_FAT32, "TEST") || vfs_create("/mnt/hda1/тека", FS_DIR)) { printf("FAIL: disk\n"); return 1; }
     if (gui_start(&fb) != GUI_OK) { printf("FAIL: gui_start\n"); return 1; }
     gui_task(0);
     if (fails) return 1;
     if (switches != GFX_MODES) { printf("FAIL: only %d modes checked\n", switches); return 1; }
-    printf("test_gui: %d steps OK, %d modes\n", step, switches);
+    printf("test_gui: %d steps OK, %d modes, %d copies\n", step, switches, copies);
     return 0;
 }
